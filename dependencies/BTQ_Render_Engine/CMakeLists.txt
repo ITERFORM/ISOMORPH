@@ -206,7 +206,6 @@ set(DASHBOARD_SOURCES
     src/data/cache_manager.cpp
     src/data/persistence.cpp
     src/data/incremental_updater.cpp
-    src/data/exchange_aggregator.cpp
     src/data/quality_monitor.cpp
     src/monitoring/performance_monitor.cpp
     src/performance/debug_overlay.cpp

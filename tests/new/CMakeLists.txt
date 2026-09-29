@@ -1,7 +1,9 @@
     cmake_minimum_required(VERSION 3.15)
 project(BTQuantManipulationDetector VERSION 2.0.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+# 23, nicht 17: cluster_engine.cpp zieht market_data_processor.hpp ->
+# hotspine_data_bridge.hpp, und die benutzt std::expected.
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -9,6 +11,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Optimization flags
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=native -flto")
 set(CMAKE_CXX_FLAGS_DEBUG "-g -O0 -Wall -Wextra")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-deprecated-literal-operator")
+
+include(FetchContent)
+FetchContent_Declare(concurrentqueue
+    GIT_REPOSITORY https://github.com/cameron314/concurrentqueue.git GIT_TAG v1.0.4)
+FetchContent_MakeAvailable(concurrentqueue)
 
 # Include directories
 include_directories(
@@ -16,6 +24,11 @@ include_directories(
     ${PROJECT_SOURCE_DIR}/include/config
     ${PROJECT_SOURCE_DIR}/../../dependencies/BTQ_Render_Engine/include
     ${PROJECT_SOURCE_DIR}/../../dependencies/ccapi/example/src/market_data_collector
+    # market_data_processor.hpp includezt "concurrentqueue.h". Der mitgecheckte
+    # moodycamel/concurrentqueue.h ist ein 31-Byte-Mock, der echte Header kommt
+    # wie im BTQ_Render_Engine per FetchContent -- daher derselbe Weg hier.
+    ${concurrentqueue_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/../../dependencies/BTQ_Render_Engine/moodycamel
 )
 
 # Source files - Core

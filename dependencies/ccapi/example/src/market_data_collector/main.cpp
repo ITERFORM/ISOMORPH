@@ -94,7 +94,7 @@ MarketDataCollector::Config loadConfig(const std::string& path) {
         std::cerr << "FATAL: no DB password. Export BTQ_DB_PASSWORD, e.g.\n"
                   << "  eval \"$(python3 -c \"import btq_secrets;"
                   << " print('export BTQ_DB_PASSWORD=' + btq_secrets.get('password'))\")\"\n";
-        return 1;
+        std::exit(1);
     }
     cfg.db_connection_string = createConnectionString(
         db.at("server").get<std::string>(),

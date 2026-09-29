@@ -37,6 +37,8 @@ HotSpineWriter::HotSpineWriter(const std::string& shm_name)
 }
 
 HotSpineWriter::~HotSpineWriter() {
+    // A partial batch would be silently lost otherwise -- writeTrade() only buffers.
+    flushBatch();
     detachFromSharedMemory();
 }
 
@@ -76,6 +78,7 @@ bool HotSpineWriter::attachToSharedMemory() {
     }
     
     // Map shared memory
+    shm_size_ = shm_size;
     shm_ptr_ = mmap(nullptr, shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd_, 0);
     if (shm_ptr_ == MAP_FAILED) {
         std::cerr << "HotSpineWriter: mmap failed: " << strerror(errno) << std::endl;
@@ -86,22 +89,36 @@ bool HotSpineWriter::attachToSharedMemory() {
     
     // Initialize pointers
     header_ = static_cast<HotSpine::SharedMemoryHeader*>(shm_ptr_);
-    trades_buffer_ = reinterpret_cast<HotSpine::HotTrade*>(static_cast<char*>(shm_ptr_) + sizeof(HotSpine::SharedMemoryHeader));
-    
+    // The reader puts the trade ring at HEADER_SIZE, not at sizeof(header).
+    trades_buffer_ = reinterpret_cast<HotSpine::HotTrade*>(static_cast<char*>(shm_ptr_) +
+                                                          HotSpine::HEADER_SIZE);
+
     // Initialize or validate header
     if (needs_init) {
         // Initialize header
-        header_->version = HotSpine::HOTSPINE_VERSION;
+        header_->magic = HotSpine::HOTSPINE_MAGIC;
+        header_->version = static_cast<uint32_t>(HotSpine::HOTSPINE_VERSION);
         header_->capacity = HotSpine::DEFAULT_CAPACITY;
         header_->write_index = 0;
         header_->read_index = 0;
         header_->lost_count = 0;
+        header_->orderbook_write_index = 0;
+        header_->orderbook_read_index = 0;
+        header_->orderbook_lost_count = 0;
+        header_->orderbook_capacity = 0;
         std::memset(header_->padding, 0, sizeof(header_->padding));
         
         std::cout << "HotSpineWriter: Created and initialized shared memory: " << shm_name_
                   << " (capacity: " << header_->capacity << " trades)" << std::endl;
     } else {
         // Validate header
+        if (header_->magic != HotSpine::HOTSPINE_MAGIC) {
+            std::cerr << "HotSpineWriter: Invalid magic 0x" << std::hex << header_->magic
+                      << std::dec << " (expected 0x" << std::hex << HotSpine::HOTSPINE_MAGIC << std::dec
+                      << ")" << std::endl;
+            detachFromSharedMemory();
+            return false;
+        }
         if (header_->version != HotSpine::HOTSPINE_VERSION) {
             std::cerr << "HotSpineWriter: Invalid shared memory version: " << header_->version
                       << " (expected: " << HotSpine::HOTSPINE_VERSION << ")" << std::endl;
@@ -109,6 +126,11 @@ bool HotSpineWriter::attachToSharedMemory() {
             return false;
         }
         
+        // lost_count is the writer's own counter and it outlives the process through
+        // the shm file. Inheriting it would make isHealthy() fail forever after one
+        // run overflowed the ring, with no way to recover.
+        __atomic_store_n(&header_->lost_count, 0, __ATOMIC_RELEASE);
+
         std::cout << "HotSpineWriter: Successfully attached to shared memory: " << shm_name_
                   << " (capacity: " << header_->capacity << " trades)" << std::endl;
     }
@@ -118,13 +140,15 @@ bool HotSpineWriter::attachToSharedMemory() {
 
 bool HotSpineWriter::detachFromSharedMemory() {
     if (shm_ptr_ != nullptr && shm_ptr_ != MAP_FAILED) {
-        if (munmap(shm_ptr_, 0) == -1) {
+        // munmap(shm_ptr_, 0) returns EINVAL and leaks the mapping.
+        if (munmap(shm_ptr_, shm_size_) == -1) {
             std::cerr << "HotSpineWriter: munmap failed: " << strerror(errno) << std::endl;
             return false;
         }
         shm_ptr_ = nullptr;
         header_ = nullptr;
         trades_buffer_ = nullptr;
+        shm_size_ = 0;
     }
     
     if (shm_fd_ != -1) {
@@ -164,23 +188,49 @@ bool HotSpineWriter::writeTrade(const MarketData::Trade& trade) {
         write_errors_++;
         return false;
     }
-    
-    // Use batching if enabled
-    if (batching_enabled_) {
+
+    if (!batching_enabled_) {
+        return writeOneToShm(trade);
+    }
+
+    // Batched: buffer the trade, and hand a full batch off to the writer *outside*
+    // the critical section. The old code called flushBatch() while still holding
+    // batch_mutex_, and flushBatch() locks it again -- a self-deadlock on the 100th
+    // trade.
+    std::vector<MarketData::Trade> full_batch;
+    {
         std::lock_guard<std::mutex> lock(batch_mutex_);
         batch_buffer_.push_back(trade);
-        
-        // Flush batch if it reaches the batch size
         if (batch_buffer_.size() >= batch_size_) {
-            flushBatch();
+            full_batch.swap(batch_buffer_);
         }
-        
-        trades_written_++;
-        return true;
     }
-    
-    // Direct write (non-batched mode)
-    // Convert trade to HotTrade format
+
+    // trades_written_ is bumped in writeBatchToShm() only, so a trade is counted
+    // once it is actually in shared memory, not once when it is buffered.
+    if (!full_batch.empty()) {
+        writeBatchToShm(full_batch);
+    }
+    return true;
+}
+
+size_t HotSpineWriter::pendingBatchSize() const {
+    std::lock_guard<std::mutex> lock(batch_mutex_);
+    return batch_buffer_.size();
+}
+
+void HotSpineWriter::flushBatch() {
+    std::vector<MarketData::Trade> batch;
+    {
+        std::lock_guard<std::mutex> lock(batch_mutex_);
+        batch.swap(batch_buffer_);
+    }
+    if (!batch.empty()) {
+        writeBatchToShm(batch);
+    }
+}
+
+bool HotSpineWriter::writeOneToShm(const MarketData::Trade& trade) {
     HotSpine::HotTrade hot_trade;
     hot_trade.ts_exchange = static_cast<uint64_t>(trade.timestamp_us);
     hot_trade.ts_local = getCurrentTimestampMicros();
@@ -188,62 +238,46 @@ bool HotSpineWriter::writeTrade(const MarketData::Trade& trade) {
     hot_trade.size = trade.quantity;
     hot_trade.symbol_id = getSymbolId(trade.exchange, trade.symbol, trade.market_type);
     hot_trade.side = (trade.side == "buy") ? 0 : 1;
-    
-    // Calculate write position
-    uint64_t write_index = header_->write_index;
-    uint64_t next_write_index = (write_index + 1) % header_->capacity;
-    
-    // Check if buffer is full
-    if (next_write_index == header_->read_index) {
-        // Buffer is full, increment lost count
-        header_->lost_count++;
+    std::memset(hot_trade.padding, 0, sizeof(hot_trade.padding));
+
+    const uint64_t write_index = __atomic_load_n(&header_->write_index, __ATOMIC_ACQUIRE);
+    const uint64_t read_index = __atomic_load_n(&header_->read_index, __ATOMIC_ACQUIRE);
+    const uint64_t next_write_index = (write_index + 1) % header_->capacity;
+
+    if (next_write_index == read_index) {
+        header_->lost_count++;  // ring full: one slot is always kept free
         write_errors_++;
         return false;
     }
-    
-    // Write trade to buffer
+
     trades_buffer_[write_index] = hot_trade;
-    
-    // Update write index (memory barrier ensured by atomic operations)
-    header_->write_index = next_write_index;
-    
+    // Release: the trade payload must be visible before the index that publishes it.
+    __atomic_store_n(&header_->write_index, next_write_index, __ATOMIC_RELEASE);
     trades_written_++;
     return true;
 }
 
-void HotSpineWriter::flushBatch() {
-    if (!isHealthy() || batch_buffer_.empty()) {
-        return;
+bool HotSpineWriter::writeBatchToShm(std::vector<MarketData::Trade>& batch) {
+    if (!isHealthy() || batch.empty()) {
+        return false;
     }
-    
-    std::vector<MarketData::Trade> batch_to_write;
-    {
-        std::lock_guard<std::mutex> lock(batch_mutex_);
-        batch_to_write.swap(batch_buffer_);
-    }
-    
-    if (batch_to_write.empty()) {
-        return;
-    }
-    
-    // Reserve space in shared memory
-    uint64_t current_write_index = header_->write_index;
-    uint64_t required_space = batch_to_write.size();
-    
-    // Check if there's enough space
-    uint64_t available_space = (header_->read_index > current_write_index)
-        ? (header_->read_index - current_write_index - 1)
-        : (header_->capacity - current_write_index + header_->read_index - 1);
-    
+
+    uint64_t current_write_index = __atomic_load_n(&header_->write_index, __ATOMIC_ACQUIRE);
+    const uint64_t read_index = __atomic_load_n(&header_->read_index, __ATOMIC_ACQUIRE);
+    const uint64_t required_space = batch.size();
+
+    // Same "one free slot" rule as writeOneToShm().
+    const uint64_t available_space = (read_index > current_write_index)
+        ? (read_index - current_write_index - 1)
+        : (header_->capacity - current_write_index + read_index - 1);
+
     if (available_space < required_space) {
-        // Not enough space, increment lost count
-        header_->lost_count += batch_to_write.size();
-        write_errors_ += batch_to_write.size();
-        return;
+        header_->lost_count += batch.size();
+        write_errors_ += batch.size();
+        return false;
     }
-    
-    // Write batch to shared memory
-    for (const auto& trade : batch_to_write) {
+
+    for (const auto& trade : batch) {
         HotSpine::HotTrade hot_trade;
         hot_trade.ts_exchange = static_cast<uint64_t>(trade.timestamp_us);
         hot_trade.ts_local = getCurrentTimestampMicros();
@@ -251,13 +285,15 @@ void HotSpineWriter::flushBatch() {
         hot_trade.size = trade.quantity;
         hot_trade.symbol_id = getSymbolId(trade.exchange, trade.symbol, trade.market_type);
         hot_trade.side = (trade.side == "buy") ? 0 : 1;
-        
+        std::memset(hot_trade.padding, 0, sizeof(hot_trade.padding));
+
         trades_buffer_[current_write_index] = hot_trade;
         current_write_index = (current_write_index + 1) % header_->capacity;
     }
-    
-    // Update write index (memory barrier ensured by atomic operations)
-    header_->write_index = current_write_index;
+
+    __atomic_store_n(&header_->write_index, current_write_index, __ATOMIC_RELEASE);
+    trades_written_ += batch.size();
+    return true;
 }
 
 bool HotSpineWriter::writeTrades(const std::vector<MarketData::Trade>& trades) {
@@ -265,15 +301,15 @@ bool HotSpineWriter::writeTrades(const std::vector<MarketData::Trade>& trades) {
         write_errors_++;
         return false;
     }
-    
+
     bool all_success = true;
     for (const auto& trade : trades) {
         if (!writeTrade(trade)) {
             all_success = false;
         }
     }
-    
+
     return all_success;
 }
 
-} // namespace HotSpine
+}  // namespace HotSpine
