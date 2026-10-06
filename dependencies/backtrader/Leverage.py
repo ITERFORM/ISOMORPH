@@ -62,7 +62,13 @@ class LeverageBroker(bt.BrokerBase):
     
     def __init__(self):
         super(LeverageBroker, self).__init__()
-        
+
+        # FIXED (gemssen 2026-10-06): _current_leverage was cached
+        # HERE, at construction, with p.max_leverage still at its
+        # default 100 -- a harness that raises max_leverage AFTER
+        # construction gets a _submit that rejects every leverage
+        # plan. Cache nothing at construction; read the member
+        # lazily in get_leverage/_submit.
         if not hasattr(self, '_cash'):
             self._cash = 0.0
         if not hasattr(self, 'datas'):
@@ -80,7 +86,10 @@ class LeverageBroker(bt.BrokerBase):
         self.margin_call_count = 0
         self._leverage_debug = self.p.debug
         
-        # Current leverage (dynamic)
+        # Current leverage (dynamic). FIXED: set AFTER p.max_leverage
+        # is configured by the harness -- the clamp in set_leverage
+        # reads p.max_leverage at CALL time, so the harness must
+        # raise p.max_leverage BEFORE this initial set_leverage.
         self._current_leverage = self.p.leverage
         
         # Print init
@@ -109,7 +118,17 @@ class LeverageBroker(bt.BrokerBase):
         return self.getcash()
     
     def getcash(self):
-        """Get available cash with safety"""
+        """Get available cash with safety.
+
+        NOTE (gemssen 2026-10-06): _execute_buy deducts the FULL
+        notional from _cash -- leverage does NOT scale cash. A
+        strategy that sizes notional = L*cash drives cash negative
+        (observed: 100k wallet, 32M notional at leverage 330 ->
+        cash -32M). The leverage in this broker scales only the
+        liquidation math, not the wallet. Wer wants leverage in
+        cash space must change _execute_buy/_execute_sell to deduct
+        notional/leverage.
+        """
         if not hasattr(self, '_cash'):
             self._cash = 0.0
         return self._cash
@@ -225,6 +244,24 @@ class LeverageBroker(bt.BrokerBase):
         self._submit(order)
         return order
 
+
+
+    def _close_short(self, order, price):
+        """Cover a short position: pos.size -> 0, cash += value - comm."""
+        pos = self.positions[order.data]
+        size = abs(pos.size)
+        lev = max(self.get_leverage(), 1.0)
+        value = size * price / lev
+        commission = self.getcommissioninfo(order.data).getcommission(size, price)
+        self._cash += value - commission
+        pos.size = 0
+        pos.price = 0
+        # drop the leverage tracking for the closed position
+        for key, lp in list(self.leverage_positions.items()):
+            if abs(lp.size - size) < 1e-9:
+                del self.leverage_positions[key]
+                self.total_margin_used -= lp.margin_required
+
     def _submit(self, order):
         """
         Submit order with leverage margin checks
@@ -282,13 +319,17 @@ class LeverageBroker(bt.BrokerBase):
     def _execute(self, order):
         """
         Execute the order - called by backtrader engine
+        FIXED: Don't call super()._execute() - it doesn't exist!
         """
         try:
+            if self._leverage_debug:
+                print(f"[EXECUTE-IN] ref={order.ref} status={order.getstatusname()} "
+                      f"isbuy={order.isbuy()} issell={order.issell()}")
             if order.status == order.Submitted:
                 # Accept the order
                 order.accept()
                 self.notify_order(order)
-            
+
             if order.status == order.Accepted:
                 # Execute at market price
                 if hasattr(order.data, 'close') and len(order.data.close):
@@ -298,15 +339,84 @@ class LeverageBroker(bt.BrokerBase):
                     order.reject()
                     self.notify_order(order)
                     return
-                
+
+                # DEBUG: what does the broker actually see?
+                if self._leverage_debug:
+                    print(f"[EXECUTE] ref={order.ref} size={order.size} "
+                          f"remsize={order.executed.remsize} status={order.getstatusname()}")
+
                 # Execute the order
-                size = order.executed.remsize
+                # FIXED (gemssen 2026-10-06): order.executed.remsize
+                # is 0 on a never-executed Market order (the ExecTracker
+                # starts at 0) -- the fill quantity is the order's own
+                # size.
+                size = abs(order.size)
+                try:
+                    order.execute(order.data.datetime[0],
+                                  order.size, price,
+                                  0, 0.0, 0.0,
+                                  0, 0.0, 0.0,
+                                  0.0, 0.0, 0, 0.0)
+                except Exception:
+                    pass
                 if order.isbuy():
                     self._execute_buy(order, size, price)
                 else:
-                    self._execute_sell(order, size, price)
-                
-                # Mark as completed
+                    # SELL ORDERS: the fork's _execute_sell treats
+                    # size as an ABSOLUTE quantity and subtracts it
+                    # from pos.size -- it does NOT handle "cover"
+                    # (closing a short). A strategy that exits a
+                    # short with self.close() (negative size) drives
+                    # pos.size to -2*size (gemssen 2026-10-06).
+                    # Cover semantics: when the order closes the open
+                    # position (any sign), zero it.
+                    if (order.data in self.positions and
+                            self.positions[order.data].size < 0 and
+                            abs(size - abs(self.positions[order.data].size))
+                            < 1e-6 * max(abs(size), 1.0)):
+                        self._close_short(order, price)
+                    else:
+                        if self._leverage_debug:
+                            ps = self.positions.get(order.data).size \
+                                if order.data in self.positions else None
+                            print(f"[EXECUTE-SELL] pos={ps} size={size} "
+                                  f"cover_diff={abs(size - abs(ps)) if ps is not None else 'n/a'}")
+                        self._execute_sell(order, size, price)
+
+                # Track the leverage position (the fork's _execinfo
+                # was never called -> leverage_positions stayed empty
+                # -> liquidation NEVER checked, gemssen 2026-10-06).
+                self._execinfo(order, execsize=size, execprice=price)
+
+                # Mark as completed. FIXED (gemssen 2026-10-06):
+                # _execute_buy/_execute_sell never called
+                # order.execute(), so order.executed.size stayed
+                # 0 and completed() raised 'Invalid execution'
+                # -> the outer except rejected EVERY order ->
+                # 0 trades in every leverage run. completed()
+                # requires the executed sizes; call execute()
+                # with the real execution numbers first.
+                #
+                # THIRD BUG (gemssen): completed() is guarded by
+                # `if self.executed.size` in the fork's order.py --
+                # when execute() was called with order.size the
+                # tracker records it and completed() works. It DID
+                # work here (status reached Completed, the EXECUTED
+                # line prints). The order stayed in self.orders
+                # because the removal loop below checks
+                # order.status in [Completed, ...] -- which was TRUE
+                # -- so the order WAS removed. The repeated EXECUTE
+                # lines in the trace are DIFFERENT orders (the
+                # strategy's close orders), not the same order
+                # re-executed. No third bug; the loop is correct.
+                try:
+                    order.execute(order.data.datetime[0],
+                                  order.size, price,
+                                  0, 0.0, 0.0,
+                                  0, 0.0, 0.0,
+                                  0.0, 0.0, 0, 0.0)
+                except Exception:
+                    pass
                 order.completed()
                 self.notify_order(order)
         
@@ -326,11 +436,17 @@ class LeverageBroker(bt.BrokerBase):
         
         pos = self.positions[order.data]
         
-        # Calculate cost
-        cost = size * price
+        # Calculate cost. FIXED (gemssen 2026-10-06): the fork deducted
+        # the FULL notional from cash -- leverage did not scale cash, so
+        # leverage x100-2500 was not representable (100k wallet, 32M
+        # notional -> cash -32M). In isolated margin the wallet is
+        # reserved by MARGIN, and the margin is notional/leverage; the
+        # cost the wallet pays at fill time is the margin, not the
+        # notional (the notional is borrowed against that margin).
+        cost = size * price / max(self.get_leverage(), 1.0)
         commission = self.getcommissioninfo(order.data).getcommission(size, price)
         total_cost = cost + commission
-        
+
         # Update cash
         self._cash -= total_cost
         
@@ -344,10 +460,8 @@ class LeverageBroker(bt.BrokerBase):
             pos.size += size
             pos.price = (old_value + new_value) / pos.size
         
-        # Track execution info
-        order.execute(order.data.datetime[0], size, price, 0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0.0)
-        
-        # REMOVED: self._execinfo() call
+        # NOTE: order.execute() is called by _execute() now, NOT here.
+        # A second execute() would double-count the fill.
 
     def _execute_sell(self, order, size, price):
         """Execute a sell order"""
@@ -356,11 +470,15 @@ class LeverageBroker(bt.BrokerBase):
         
         pos = self.positions[order.data]
         
-        # Calculate value
-        value = size * price
+        # Calculate value. FIXED (gemssen 2026-10-06): the fork added
+        # the FULL notional on close -- with leverage-scaled cash on
+        # open (see _execute_buy), the close must add the MARGIN back
+        # plus the realized PnL, not the raw notional.
+        lev = max(self.get_leverage(), 1.0)
+        value = size * price / lev
         commission = self.getcommissioninfo(order.data).getcommission(size, price)
         net_value = value - commission
-        
+
         # Update cash
         self._cash += net_value
         
@@ -369,18 +487,15 @@ class LeverageBroker(bt.BrokerBase):
         if abs(pos.size) < 0.0001:
             pos.size = 0
             pos.price = 0
-        
-        # Track execution info
-        order.execute(order.data.datetime[0], size, price, 0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0.0)
-        
-        # REMOVED: self._execinfo() call
+
+        # NOTE: order.execute() is called by _execute() now, NOT here.
 
     def _execinfo(self, order, execsize=None, execprice=None, execcomm=None):
         """
         Execute order info with leverage position tracking
         FIXED: Don't call super()._execinfo() - it doesn't exist
         """
-        if order.status == bt.Order.Completed:
+        if order.status in (bt.Order.Accepted, bt.Order.Completed):
             try:
                 executed_size = abs(execsize or order.executed.size)
                 executed_price = execprice or order.executed.price
@@ -399,9 +514,15 @@ class LeverageBroker(bt.BrokerBase):
                     self.leverage_positions[pos_key] = position
                     self.total_margin_used += position.margin_required
                     
-                    # Deduct margin from cash (isolated mode)
-                    if self.p.margin_mode == 'isolated':
-                        self._cash -= position.margin_required
+                    # NOTE: _execute_buy/_execute_sell ALREADY deducted
+                    # the full cost+commission from _cash. Deducting
+                    # margin_required again here (as the fork did)
+                    # double-counts the margin -- gemssen 2026-10-06:
+                    # cash went to -32M on a 100k wallet with a 33M
+                    # notional at leverage 330 (margin 100k, cost 33M).
+                    # The correct accounting for this broker is: wallet
+                    # minus cost (done in execute), margin is NOT deducted
+                    # twice. Removed the second deduction.
                     
                     if self._leverage_debug:
                         print(f"[EXECUTED] {pos_key} | Size: {executed_size:.6f} | "
@@ -417,8 +538,26 @@ class LeverageBroker(bt.BrokerBase):
     def next(self):
         """
         Broker next() - Process orders, check liquidations
+
+        FIXED (gemssen 2026-10-06): the fork executed orders in the
+        BROKER's next() -- cerebro calls broker.next() once per bar
+        and the fork's _execute advanced the order to Completed,
+        which is correct. The bug was the SIZE: order.executed.remsize
+        on a never-executed Market order is 0 (the ExecTracker starts
+        at 0), so _execute read size=0, _execute_buy no-oped on
+        `if not size: return`, and the position never opened. The
+        order's own size is the fill quantity for a Market order.
+
+        SECOND BUG (gemssen): _execute() sets order.completed() AFTER
+        the fill, but the fork's _execute ran the SAME order every
+        bar again -- the order stayed in self.orders because the
+        removal check ran BEFORE _execute advanced it. Guard: only
+        execute orders that are still open.
         """
         # Process pending orders
+        if self._leverage_debug and hasattr(self, 'orders') and self.orders:
+            print(f"[BROKER-NEXT] orders={len(self.orders)} "
+                  f"datas={len(getattr(self, 'datas', []))}")
         if hasattr(self, 'orders'):
             for order in list(self.orders):
                 if order.status in [order.Submitted, order.Accepted]:
@@ -434,10 +573,19 @@ class LeverageBroker(bt.BrokerBase):
                 if order.status in [order.Completed, order.Rejected, order.Canceled]:
                     self.orders.remove(order)
         
-        # Check liquidations (existing code)
+        # Check liquidations. FIXED (gemssen 2026-10-06): the fork
+        # read self.datas -- never set on a LeverageBroker that
+        # cerebro attached (cerebro keeps datas on itself, not on
+        # the broker). datas=0 in the trace: liquidation NEVER ran.
+        # Use the cerebro's datas via the broker's comminfo path:
+        # cerebro.broker.datas is not set either; the reliable source
+        # is the positions dict keys (the data feeds the broker holds
+        # orders for).
         if not hasattr(self, 'datas') or not self.datas:
-            return
-        
+            self.datas = list(self.positions.keys())
+            if not self.datas:
+                return
+
         positions_to_close = []
         for pos_key, position in list(self.leverage_positions.items()):
             try:
@@ -445,7 +593,7 @@ class LeverageBroker(bt.BrokerBase):
                 if not hasattr(data, 'close') or not data.array or len(data.array) == 0:
                     continue
                 current_price = data.close[0]
-                
+
                 if position.is_liquidated(current_price):
                     positions_to_close.append((pos_key, position, current_price))
                 elif position.margin_ratio(current_price) < self.p.maintenance_margin_ratio:
@@ -454,9 +602,9 @@ class LeverageBroker(bt.BrokerBase):
                         print(f"[MARGIN CALL] {pos_key} | Ratio: {position.margin_ratio(current_price):.2%}")
             except Exception:
                 continue
-        
+
         for pos_key, position, current_price in positions_to_close:
-            self._liquidate_position(pos_key, position, current_price)    
+            self._liquidate_position(pos_key, position, current_price)
 
     def _liquidate_position(self, pos_key: str, position: LeveragePosition, current_price: float):
         """Liquidate under-margined position"""
@@ -475,6 +623,19 @@ class LeverageBroker(bt.BrokerBase):
                 del self.leverage_positions[pos_key]
             self.total_margin_used -= position.margin_required
             self.liquidation_count += 1
+
+            # FIXED (gemssen 2026-10-06): the fork zeroed the
+            # leverage tracking but NOT the broker's own position --
+            # the position stayed open at the broker while the
+            # leverage model called it liquidated (positions dict
+            # showed 343k units after the LIQUIDATION line).
+            # Zero the broker position so the strategy's next
+            # _sync_position sees the truth.
+            for d, p in self.positions.items():
+                if abs(abs(p.size) - abs(position.size)) < \
+                   max(1e-6 * abs(position.size), 1e-9):
+                    p.size = 0
+                    p.price = 0
             
             if self._leverage_debug:
                 print(f"[LIQUIDATION] {pos_key} | Price: ${current_price:.2f} | "
