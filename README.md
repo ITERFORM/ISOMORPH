@@ -1,11 +1,12 @@
-# BTQuant: High-Frequency Trading Meets Simplicity
+# ISOMORPH
+BY ITERFORM: High-Frequency Trading Meets Simplicity
 
 [![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/)
 [![C++ Version](https://img.shields.io/badge/c%2B%2B-17+-red.svg)](https://en.cppreference.com/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Backtrader](https://img.shields.io/badge/backtrader-fork-orange.svg)](https://www.backtrader.com/)
 
-BTQuant is a high-frequency algorithmic trading framework that processes thousands of trades per second across multiple exchanges with **zero API rate limits**. It combines Python's flexibility with C++'s performance, featuring real-time market manipulation detection, ultra-low latency shared memory data pipelines, and institutional-grade backtesting capabilities.
+ISOMORPH is a high-frequency algorithmic trading framework that processes thousands of trades per second across multiple exchanges with **zero API rate limits**. It combines Python's flexibility with C++'s performance, featuring real-time market manipulation detection, ultra-low latency shared memory data pipelines, and institutional-grade backtesting capabilities.
 
 ## 🚀 Key Features
 
@@ -30,12 +31,12 @@ BTQuant is a high-frequency algorithmic trading framework that processes thousan
 
 ```bash
 # Clone repository with submodules
-git clone --recurse-submodules https://github.com/ItsXactlY/BTQuant.git
-cd BTQuant
+git clone --recurse-submodules https://github.com/ItsXactlY/ISOMORPH.git
+cd ISOMORPH
 
 # Run automated installer
 # Comes with:
-# - BTQuant python setup
+# - ISOMORPH python setup
 # - CCAPI C++ Setup
 # - CCAPI C++ Modules (market data collector, manipulation dectector, ...)
 # - Handling Setup of Shared Memory at /dev/shm/BTQ... 
@@ -112,7 +113,7 @@ cd tests/new/build
 
 ## 🏗️ Architecture
 
-BTQuant implements a hybrid Python/C++ architecture for maximum performance and flexibility:
+ISOMORPH implements a hybrid Python/C++ architecture for maximum performance and flexibility:
 
 ### Data Collection Layer (C++)
 - **CCAPI Collectors**: Native WebSocket connections to Binance, OKX, Bybit, Coinbase, Kraken
@@ -173,7 +174,7 @@ BTQuant implements a hybrid Python/C++ architecture for maximum performance and 
 
 ## 🎯 Real-Time Detection
 
-BTQuant includes a sophisticated C++ detection engine that monitors live market data for manipulation patterns:
+ISOMORPH includes a sophisticated C++ detection engine that monitors live market data for manipulation patterns:
 
 ### Detection Algorithms
 - **Stop Hunt Detector**: Identifies fake wicks and stop-loss hunting across exchanges
@@ -206,13 +207,13 @@ Zero API rate limits
 
 ## 🤝 Contributing
 
-We welcome contributions! Please see our [GitHub repository](https://github.com/ItsXactlY/BTQuant) for contribution guidelines.
+We welcome contributions! Please see our [GitHub repository](https://github.com/ItsXactlY/ISOMORPH) for contribution guidelines.
 
 ### Development Setup
 ```bash
 # Fork and clone
-git clone https://github.com/itsXactlY/BTQuant.git
-cd BTQuant
+git clone https://github.com/itsXactlY/ISOMORPH.git
+cd ISOMORPH
 
 # Set up development environment
 bash Installers/install.sh --dev
@@ -223,7 +224,7 @@ python -m pytest
 
 ## 📄 License
 
-BTQuant is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+ISOMORPH is licensed under the MIT License. See [LICENSE](LICENSE) for details.
 
 ## 🙏 Acknowledgments
 
@@ -234,6 +235,6 @@ BTQuant is licensed under the MIT License. See [LICENSE](LICENSE) for details.
 
 ---
 
-**BTQuant**: High-Frequency Trading Meets Simplicity. Real-Time Detection, Zero Limits, Maximum Performance.
+**ISOMORPH**: High-Frequency Trading Meets Simplicity. Real-Time Detection, Zero Limits, Maximum Performance.
 
 Ready to start building? Check out the [Quick Start Guide](docs/quickstart.md) or dive into [Real-Time Detection](tests/new/)!
