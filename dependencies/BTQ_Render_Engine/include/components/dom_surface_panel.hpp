@@ -118,6 +118,7 @@ class DomSurfacePanel : public PanelBase {
  private:
   std::shared_ptr<RenderEngine::MarketDataProcessor> processor_;
   uint32_t current_symbol_id_ = 0;
+  uint32_t trade_subscription_id_ = 0;
 
   // Visualization parameters
   int history_depth_ = 300;         // Number of snapshots to show (X-axis time)
@@ -191,7 +192,7 @@ class DomSurfacePanel : public PanelBase {
 
   // Trade Bubbles Methods
   void updateTradeBubbles();
-  void processRecentTrades();
+  void processRecentTrades(const RenderEngine::SymbolAnalytics& analytics);
   void renderTradeBubbles();
   void cleanupOldTradeBubbles();
   float calculateBubbleRadius(double volume) const;

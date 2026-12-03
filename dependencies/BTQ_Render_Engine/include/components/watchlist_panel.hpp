@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../hotspine_data_bridge.hpp"
@@ -112,7 +113,10 @@ class WatchlistPanel : public PanelBase {
   // Multiple watchlist groups
   std::map<std::string, std::map<uint32_t, WatchlistEntry>> watchlist_groups_;
   std::vector<std::string> group_names_;
-  std::string current_group_name_ = "Default";
+    std::string current_group_name_ = "Default";
+    // Einmaliger Auto-Fill: leere Watchlist beim ersten Live-Update füllen
+    // (Start mit 0 Symbolen war der "nothing works proper"-Zustand).
+    bool auto_filled_ = false;
 
   // Display orders for each group
   std::map<std::string, std::vector<uint32_t>> group_display_orders_;
@@ -123,6 +127,12 @@ class WatchlistPanel : public PanelBase {
   char filter_buffer_[256] = {0};
   char new_symbol_buffer_[128] = {0};  // Buffer for new symbol input
   uint32_t selected_symbol_id_ = 0;
+  // Groups already scanned for duplicate base assets (config-restore +
+  // auto-fill can bring two BTCUSDT ids into one group).
+  std::unordered_set<std::string> deduped_groups_;
+  void dedupe_current_group_by_base();
+  bool dedupe_done_ = false;
+  int dedupe_wait_ = 0;
   SymbolSelectedCallback on_symbol_selected_;
 
   // Configuration

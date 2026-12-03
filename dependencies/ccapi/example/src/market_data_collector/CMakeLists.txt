@@ -43,6 +43,17 @@ target_compile_definitions(market_data_collector
         CCAPI_ENABLE_EXCHANGE_BINANCE
         CCAPI_ENABLE_EXCHANGE_OKX
         CCAPI_ENABLE_EXCHANGE_BYBIT
+        # Full spot universe (9 venues). Without these macros Session::start()
+        # never creates the service, and Session::subscribe() aborted the WHOLE
+        # batch at the first missing service (alphabetical order: binance ✓,
+        # bitget ✗ → return → everything after never subscribed; observed
+        # live: only binance connected + "please enable exchange: bitget").
+        CCAPI_ENABLE_EXCHANGE_GATEIO
+        CCAPI_ENABLE_EXCHANGE_KUCOIN
+        CCAPI_ENABLE_EXCHANGE_BITGET
+        CCAPI_ENABLE_EXCHANGE_MEXC
+        CCAPI_ENABLE_EXCHANGE_WHITEBIT
+        CCAPI_ENABLE_EXCHANGE_HUOBI
 )
 
 target_include_directories(market_data_collector PRIVATE
@@ -53,5 +64,8 @@ target_link_libraries(market_data_collector
     PRIVATE
         odbc
         pthread
+        # gzip/deflate-compressed websocket frames (huobi/gateio services)
+        # pull in inflateInit2_ via the newly enabled exchange services.
+        z
         hotspine_writer
 )

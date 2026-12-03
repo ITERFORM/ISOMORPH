@@ -12,8 +12,18 @@ constexpr uint32_t HOTSPINE_MAGIC = 0x42545155;
 
 // Shared memory layout constants
 constexpr uint64_t HOTSPINE_VERSION = 2;
-constexpr uint64_t DEFAULT_CAPACITY = 1000000;          // 1 million trades
-constexpr uint64_t DEFAULT_ORDERBOOK_CAPACITY = 100000; // 100k orderbooks
+constexpr uint64_t DEFAULT_CAPACITY = 1000000;           // 1 million trades
+// 100k book snapshots for the FULL exchange universe (11 venues, ~150-200
+// liquid pairs ≈ 800-1200 snaps/s). Slot = 2112 B → ~211 MB ring
+// (shm total ≈ 251 MB; RAM available ~19 GB). Window ≈ 100k/rate →
+// 80-125 s at the full universe, >10 min at today's 3-exchange rate —
+// plenty for live heatmap/DOM/footprint (long-term history is accumulated
+// app-side in OrderbookSnapshotManager).
+constexpr uint64_t DEFAULT_ORDERBOOK_CAPACITY = 100000;
+// Levels kept per side (bids/asks). u8 counts; best-N after sorting at the
+// writer. Fixed size keeps the slot stride constant — this is THE single
+// contract (the old 24 B stub / 20×2 ctypes / 200×2 bridge disagreed).
+constexpr uint8_t HOTSPINE_MAX_BOOK_LEVELS = 64;
 constexpr size_t HEADER_SIZE = 4096;                    // 4KB for header
 
 // Shared memory header structure
@@ -48,17 +58,26 @@ struct HotTrade {
 };
 static_assert(sizeof(HotTrade) == 40, "reader indexes trades at 40 bytes per slot");
 
-// Orderbook snapshot. The writer does not publish these yet; the struct exists so
-// calculateSharedMemorySize() can reserve room for the ring once it does.
-struct HotOrderbookSnapshot {
+// One orderbook snapshot = fixed 2112 B slot (alignas 64 for cache lines).
+// MUST match BTQ_Render_Engine/include/hotspine_data_bridge.hpp (the live
+// consumer) and backtrader/hotspine/reader.py (ctypes mirror) exactly.
+struct HotOrderbookLevel {
+    double price;
+    double size;
+};
+
+struct alignas(64) HotOrderbookSnapshot {
     uint64_t ts_exchange;
     uint64_t ts_local;
     uint32_t symbol_id;
     uint8_t bids_count;
     uint8_t asks_count;
     uint8_t padding[2];
+    HotOrderbookLevel bids[HOTSPINE_MAX_BOOK_LEVELS];
+    HotOrderbookLevel asks[HOTSPINE_MAX_BOOK_LEVELS];
 };
-static_assert(sizeof(HotOrderbookSnapshot) == 24, "reader expects 24 bytes per book slot");
+static_assert(sizeof(HotOrderbookSnapshot) == 2112,
+              "slot stride must match bridge (alignas 64 of 24+64*16*2=2072)");
 
 // The reader places the trade ring at HEADER_SIZE and the orderbook ring directly
 // behind it, so every offset here is absolute from the start of the segment.

@@ -12,6 +12,14 @@
 
 namespace HotSpine {
 
+// Deterministic symbol id stamped into every ring record: djb2 over
+// "exchange:symbol:market_type". Exported (was file-static) so the collector
+// can emit the id<->symbol mapping file with EXACTLY the ids that land in the
+// ring — single source of truth, no drift possible.
+uint32_t generateSymbolId(const std::string& exchange,
+                          const std::string& symbol,
+                          const std::string& market_type);
+
 // HotSpine shared memory writer interface
 class HotSpineWriter {
 public:
@@ -23,6 +31,16 @@ public:
     
     // Write batch of trades to HotSpine (more efficient)
     bool writeTrades(const std::vector<MarketData::Trade>& trades);
+
+    // Publish one orderbook snapshot into the book ring (absolute write
+    // index, slot = idx % orderbook_capacity — the semantics the BTQ bridge
+    // reader implements). Levels: best-first arrays, counts clamped to
+    // HOTSPINE_MAX_BOOK_LEVELS. No-op until attach() grew the segment and
+    // header->orderbook_capacity > 0.
+    bool writeOrderBook(const std::string& exchange, const std::string& symbol,
+                        const std::string& market_type, uint64_t ts_exchange,
+                        const HotOrderbookLevel* bids, size_t nbids,
+                        const HotOrderbookLevel* asks, size_t nasks);
     
     // Get statistics
     uint64_t getTradesWritten() const { return trades_written_; }
@@ -46,6 +64,7 @@ private:
     size_t shm_size_{0};  // munmap needs the real length, not 0
     SharedMemoryHeader* header_{nullptr};
     HotTrade* trades_buffer_{nullptr};
+    HotOrderbookSnapshot* books_buffer_{nullptr};
 
     mutable std::atomic<uint64_t> trades_written_{0};
     mutable std::atomic<uint64_t> write_errors_{0};

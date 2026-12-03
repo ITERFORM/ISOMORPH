@@ -28,6 +28,11 @@ class QuantWorkspaceComponent : public UIComponent {
 
   PanelManager* getPanelManager() { return panel_manager_.get(); }
 
+  // Dashboard-Controls utility window: hidden by default (it covered the
+  // bottom-right panels); menubar → View → Dashboard Controls reopens it.
+  void set_show_dashboard_controls(bool v) { show_dashboard_controls_ = v; }
+  bool get_show_dashboard_controls() const { return show_dashboard_controls_; }
+
   void initialize_vulkan_resources(VulkanCore* core) override;
   void clear_data() override;
 
@@ -51,7 +56,7 @@ class QuantWorkspaceComponent : public UIComponent {
   HierarchicalSelectorState selector_state_;
 
   // UI state
-  bool show_dashboard_controls_ = true;
+  bool show_dashboard_controls_ = false;  // utility window — menubar View toggles it
 
   // Order input state
   double order_quantity_ = 1.0;

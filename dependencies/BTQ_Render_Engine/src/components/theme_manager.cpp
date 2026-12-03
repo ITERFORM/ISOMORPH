@@ -1,5 +1,7 @@
 #include "../../include/components/theme_manager.hpp"
 
+#include "implot.h"
+
 #include <iostream>
 
 #include "../../include/ui/unified_theme_system.hpp"
@@ -28,18 +30,18 @@ void ThemeManager::applyTheme(ThemeType type) {
 
   if (type == ThemeType::DarkNeon) {
     // MMT Deep Void - dark, clean, professional Quantower-style palette
-    current_colors_.background = ImVec4(0.043f, 0.055f, 0.067f, 1.0f);  // #0B0E11
+    current_colors_.background = ImVec4(0.040f, 0.051f, 0.071f, 1.0f);  // #0A0D12
     current_colors_.text = ImVec4(0.82f, 0.84f, 0.86f, 1.0f);           // #D1D7DE
-    current_colors_.text_dim = ImVec4(0.45f, 0.48f, 0.52f, 1.0f);
+    current_colors_.text_dim = ImVec4(0.50f, 0.54f, 0.60f, 1.0f);
     current_colors_.accent_green = ImVec4(0.0f, 0.9f, 0.4f, 1.0f);      // #00E566 - Neon Mint
     current_colors_.accent_red = ImVec4(0.9f, 0.1f, 0.15f, 1.0f);       // #E61926 - Crimson
     current_colors_.accent_cyan = ImVec4(0.0f, 0.9f, 0.4f, 1.0f);       // #00E566 - Neon Mint
     current_colors_.accent_magenta = ImVec4(0.9f, 0.1f, 0.15f, 1.0f);   // #E61926 - Crimson
 
     // Panel backgrounds - uniform deep void
-    current_colors_.panel_bg = ImVec4(0.082f, 0.098f, 0.118f, 1.0f);    // #15191E
-    current_colors_.border = ImVec4(0.165f, 0.180f, 0.196f, 1.0f);      // #2A2E33
-    current_colors_.header_bg = ImVec4(0.082f, 0.098f, 0.118f, 1.0f);   // #15191E
+    current_colors_.panel_bg = ImVec4(0.063f, 0.078f, 0.106f, 1.0f);    // #10141B cool deep panel
+    current_colors_.border = ImVec4(0.137f, 0.169f, 0.220f, 1.0f);      // #232B38 hairline definition
+    current_colors_.header_bg = ImVec4(0.055f, 0.067f, 0.090f, 1.0f);   // #0E1117 recessed title
 
     // Chart-specific
     current_colors_.chart_grid = ImVec4(0.10f, 0.12f, 0.14f, 0.4f);     // #1A1E24
@@ -57,27 +59,28 @@ void ThemeManager::applyTheme(ThemeType type) {
 void ThemeManager::updateImGuiStyle() {
   ImGuiStyle& style = ImGui::GetStyle();
 
-  // MMT Deep Void - zero rounding, clean edges, Quantower look
-  style.WindowRounding = 0.0f;
-  style.FrameRounding = 0.0f;
-  style.PopupRounding = 0.0f;
-  style.ScrollbarRounding = 0.0f;
-  style.GrabRounding = 0.0f;
-  style.TabRounding = 0.0f;
+  // A+++ surfaces: soft tech-rounding, breathing room, hairline definition
+  style.WindowRounding = 5.0f;
+  style.ChildRounding = 4.0f;
+  style.FrameRounding = 3.0f;
+  style.PopupRounding = 4.0f;
+  style.ScrollbarRounding = 5.0f;
+  style.GrabRounding = 3.0f;
+  style.TabRounding = 4.0f;
 
-  // No borders
+  // Borders: panel hairlines are pushed per-panel (glass), frames flat
   style.WindowBorderSize = 0.0f;
   style.FrameBorderSize = 0.0f;
 
-  // Compact padding/spacing
-  style.WindowPadding = ImVec2(4, 4);
-  style.FramePadding = ImVec2(4, 3);
-  style.ItemSpacing = ImVec2(4, 3);
-  style.ItemInnerSpacing = ImVec2(4, 2);
+  // Breathing room (was4/4 — crammed)
+  style.WindowPadding = ImVec2(8, 6);
+  style.FramePadding = ImVec2(7, 4);
+  style.ItemSpacing = ImVec2(7, 4);
+  style.ItemInnerSpacing = ImVec2(5, 3);
 
-  // Thin scrollbars
-  style.ScrollbarSize = 8.0f;
-  style.GrabMinSize = 6.0f;
+  // Scrollbars
+  style.ScrollbarSize = 11.0f;
+  style.GrabMinSize = 8.0f;
 
   // Colors - MMT Deep Void palette
   const auto& c = current_colors_;
@@ -91,14 +94,14 @@ void ThemeManager::updateImGuiStyle() {
   style.Colors[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
 
   // Frame background
-  style.Colors[ImGuiCol_FrameBg] = ImVec4(0.06f, 0.07f, 0.09f, 0.9f);
-  style.Colors[ImGuiCol_FrameBgHovered] = ImVec4(0.10f, 0.12f, 0.14f, 0.95f);
-  style.Colors[ImGuiCol_FrameBgActive] = ImVec4(0.14f, 0.16f, 0.18f, 1.0f);
+  style.Colors[ImGuiCol_FrameBg] = ImVec4(0.086f, 0.102f, 0.133f, 0.95f);
+  style.Colors[ImGuiCol_FrameBgHovered] = ImVec4(0.114f, 0.133f, 0.173f, 0.95f);
+  style.Colors[ImGuiCol_FrameBgActive] = ImVec4(0.145f, 0.165f, 0.208f, 1.0f);
 
   // Title bars - match panel bg, no accent bleed
-  style.Colors[ImGuiCol_TitleBg] = ImVec4(0.06f, 0.07f, 0.09f, 1.0f);
+  style.Colors[ImGuiCol_TitleBg] = ImVec4(0.047f, 0.055f, 0.071f, 1.0f);
   style.Colors[ImGuiCol_TitleBgActive] = c.header_bg;
-  style.Colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.06f, 0.07f, 0.09f, 0.75f);
+  style.Colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.047f, 0.055f, 0.071f, 0.75f);
 
   style.Colors[ImGuiCol_MenuBarBg] = ImVec4(0.07f, 0.08f, 0.10f, 0.9f);
 
@@ -114,14 +117,14 @@ void ThemeManager::updateImGuiStyle() {
   style.Colors[ImGuiCol_SliderGrabActive] = c.accent_green;
 
   // Buttons
-  style.Colors[ImGuiCol_Button] = ImVec4(0.10f, 0.12f, 0.14f, 0.7f);
-  style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.14f, 0.16f, 0.18f, 0.85f);
-  style.Colors[ImGuiCol_ButtonActive] = ImVec4(0.18f, 0.20f, 0.22f, 1.0f);
+  style.Colors[ImGuiCol_Button] = ImVec4(0.086f, 0.102f, 0.133f, 0.85f);
+  style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.114f, 0.133f, 0.173f, 0.95f);
+  style.Colors[ImGuiCol_ButtonActive] = ImVec4(0.145f, 0.165f, 0.208f, 1.0f);
 
   // Headers
-  style.Colors[ImGuiCol_Header] = ImVec4(0.10f, 0.12f, 0.14f, 0.7f);
-  style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.14f, 0.16f, 0.18f, 0.85f);
-  style.Colors[ImGuiCol_HeaderActive] = ImVec4(0.18f, 0.20f, 0.22f, 0.95f);
+  style.Colors[ImGuiCol_Header] = ImVec4(0.086f, 0.102f, 0.133f, 0.9f);
+  style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.0f, 0.9f, 0.4f, 0.22f);
+  style.Colors[ImGuiCol_HeaderActive] = ImVec4(0.0f, 0.9f, 0.4f, 0.35f);
 
   // Separators
   style.Colors[ImGuiCol_Separator] = c.border;
@@ -134,11 +137,17 @@ void ThemeManager::updateImGuiStyle() {
   style.Colors[ImGuiCol_ResizeGripActive] = c.accent_green;
 
   // Tabs
-  style.Colors[ImGuiCol_Tab] = ImVec4(0.06f, 0.07f, 0.09f, 0.85f);
-  style.Colors[ImGuiCol_TabHovered] = ImVec4(0.10f, 0.12f, 0.14f, 0.95f);
-  style.Colors[ImGuiCol_TabActive] = c.panel_bg;
-  style.Colors[ImGuiCol_TabUnfocused] = ImVec4(0.06f, 0.07f, 0.09f, 0.8f);
-  style.Colors[ImGuiCol_TabUnfocusedActive] = ImVec4(0.08f, 0.09f, 0.11f, 0.9f);
+  style.Colors[ImGuiCol_Tab] = ImVec4(0.055f, 0.067f, 0.090f, 0.85f);
+  style.Colors[ImGuiCol_TabHovered] = ImVec4(0.0f, 0.9f, 0.4f, 0.20f);
+  style.Colors[ImGuiCol_TabSelected] = ImVec4(0.0f, 0.9f, 0.4f, 0.16f);
+  style.Colors[ImGuiCol_TabDimmed] = ImVec4(0.055f, 0.067f, 0.090f, 0.8f);
+  style.Colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.070f, 0.085f, 0.113f, 0.9f);
+
+  // Tables: header band + alternating rows (the "washed gray" fix)
+  style.Colors[ImGuiCol_TableHeaderBg] = ImVec4(0.047f, 0.055f, 0.071f, 1.0f);
+  style.Colors[ImGuiCol_TableRowBgAlt] = ImVec4(0.055f, 0.067f, 0.090f, 0.55f);
+  style.Colors[ImGuiCol_TableBorderLight] = ImVec4(0.10f, 0.12f, 0.15f, 1.0f);
+  style.Colors[ImGuiCol_TableBorderStrong] = ImVec4(0.16f, 0.19f, 0.24f, 1.0f);
 
   // Plot colors - Neon Mint for lines, Crimson for hover
   style.Colors[ImGuiCol_PlotLines] = c.accent_green;
@@ -153,17 +162,33 @@ void ThemeManager::updateImGuiStyle() {
   style.Colors[ImGuiCol_NavWindowingHighlight] = ImVec4(0.0f, 0.9f, 0.4f, 0.5f);
   style.Colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0.043f, 0.055f, 0.067f, 0.6f);
   style.Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.043f, 0.055f, 0.067f, 0.6f);
+
+  // ImPlot: plots were default-style islands next to the themed panels.
+  ImPlotStyle& ps = ImPlot::GetStyle();
+  ps.PlotPadding = ImVec2(8, 6);
+  ps.LabelPadding = ImVec2(4, 3);
+  ps.LegendPadding = ImVec2(6, 4);
+  ps.PlotBorderSize = 0.0f;
+  ps.Colors[ImPlotCol_PlotBg] = ImVec4(0.045f, 0.055f, 0.071f, 1.0f);
+  ps.Colors[ImPlotCol_PlotBorder] = ImVec4(0.137f, 0.169f, 0.220f, 1.0f);
+  ps.Colors[ImPlotCol_AxisGrid] = ImVec4(0.10f, 0.12f, 0.15f, 0.55f);
+  ps.Colors[ImPlotCol_AxisTick] = ImVec4(0.13f, 0.15f, 0.19f, 1.0f);
+  ps.Colors[ImPlotCol_AxisText] = ImVec4(0.50f, 0.54f, 0.60f, 1.0f);
+  ps.Colors[ImPlotCol_TitleText] = ImVec4(0.82f, 0.84f, 0.86f, 1.0f);
+  ps.Colors[ImPlotCol_InlayText] = ImVec4(0.82f, 0.84f, 0.86f, 1.0f);
+  ps.Colors[ImPlotCol_FrameBg] = ImVec4(0.055f, 0.067f, 0.090f, 1.0f);
 }
 
 void ThemeManager::pushGlassStyle() {
-  // MMT Deep Void - no border, dark panel background
+  // Elevated panel: deep surface + hairline definition (the flat-blur fix)
   ImGui::PushStyleColor(ImGuiCol_WindowBg, current_colors_.panel_bg);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+  ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.137f, 0.169f, 0.220f, 0.85f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
 }
 
 void ThemeManager::popGlassStyle() {
   ImGui::PopStyleVar(1);
-  ImGui::PopStyleColor(1);
+  ImGui::PopStyleColor(2);
 }
 
 void ThemeManager::toggleTheme() {

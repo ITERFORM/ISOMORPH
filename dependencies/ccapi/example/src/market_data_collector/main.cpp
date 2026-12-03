@@ -77,30 +77,37 @@ MarketDataCollector::Config loadConfig(const std::string& path) {
     // Load configuration from file
     in >> j;
 
-    MarketDataCollector::Config cfg;
+   MarketDataCollector::Config cfg;
 
-    auto db = j.at("db");
-    // Password is NEVER stored in the repo config. Resolution order:
-    //   1. $BTQ_DB_PASSWORD   (export it, or source the secrets file)
-    //   2. the "password" key, which is expected to be EMPTY in git
-    // Keeping the key present means this file does not need changing when
-    // the resolution order grows.
-    std::string db_password = db.value("password", "");
-    if (const char* env_pw = std::getenv("BTQ_DB_PASSWORD");
-        env_pw && *env_pw) {
-        db_password = env_pw;
+    // HotSpine-only mode (enable_mssql=false): no DB is needed, no
+    // credentials are required. Resolve DB connection only when MS SQL is on.
+    cfg.enable_mssql              = j.value("enable_mssql", true);
+    cfg.enable_exclusive_hotspine = j.value("enable_exclusive_hotspine", false);
+
+    if (cfg.enable_mssql) {
+        auto db = j.at("db");
+        // Password is NEVER stored in the repo config. Resolution order:
+        //   1. $BTQ_DB_PASSWORD   (export it, or source the secrets file)
+        //   2. the "password" key, which is expected to be EMPTY in git
+        // Keeping the key present means this file does not need changing when
+        // the resolution order grows.
+        std::string db_password = db.value("password", "");
+        if (const char* env_pw = std::getenv("BTQ_DB_PASSWORD");
+            env_pw && *env_pw) {
+            db_password = env_pw;
+        }
+        if (db_password.empty()) {
+            std::cerr << "FATAL: no DB password. Export BTQ_DB_PASSWORD, e.g.\n"
+                      << "  eval \"$(python3 -c \"import btq_secrets;"
+                      << " print('export BTQ_DB_PASSWORD=' + btq_secrets.get('password'))\")\"\n";
+            std::exit(1);
+        }
+        cfg.db_connection_string = createConnectionString(
+            db.at("server").get<std::string>(),
+            db.at("database").get<std::string>(),
+            db.at("user").get<std::string>(),
+            db_password);
     }
-    if (db_password.empty()) {
-        std::cerr << "FATAL: no DB password. Export BTQ_DB_PASSWORD, e.g.\n"
-                  << "  eval \"$(python3 -c \"import btq_secrets;"
-                  << " print('export BTQ_DB_PASSWORD=' + btq_secrets.get('password'))\")\"\n";
-        std::exit(1);
-    }
-    cfg.db_connection_string = createConnectionString(
-        db.at("server").get<std::string>(),
-        db.at("database").get<std::string>(),
-        db.at("user").get<std::string>(),
-        db_password);
 
     cfg.timeframes = j.at("timeframes").get<std::vector<std::string>>();
 
@@ -127,10 +134,6 @@ MarketDataCollector::Config loadConfig(const std::string& path) {
     cfg.orderbook_buffer_size    = j.value("orderbook_buffer_size", 100);
     cfg.flush_interval_ms        = j.value("flush_interval_ms", 1000);
     cfg.stats_report_interval_s  = j.value("stats_report_interval_s", 10);
-
-    // New configuration options
-    cfg.enable_mssql              = j.value("enable_mssql", true);
-    cfg.enable_exclusive_hotspine = j.value("enable_exclusive_hotspine", false);
 
     return cfg;
 }

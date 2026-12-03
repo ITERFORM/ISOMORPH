@@ -1,6 +1,8 @@
 #include "../../include/components/time_and_sales.hpp"
 
 #include <cmath>
+#include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -265,7 +267,7 @@ void TimeAndSalesPanel::render_controls() {
 
   // Add audio alert controls
   ImGui::Separator();
-  ImGui::Text("Audio Alert Settings:");
+  if (ImGui::CollapsingHeader("Audio Alert Settings")) {
 
   ImGui::AlignTextToFramePadding();
   ImGui::Text("Threshold Multiplier:");
@@ -293,6 +295,7 @@ void TimeAndSalesPanel::render_controls() {
   ImGui::SameLine();
   ImGui::SetNextItemWidth(100);
   ImGui::DragInt("##duration", &tone_duration_ms_, 1.0f, 50, 1000, "%d ms");
+  }
 
   // Add trade filtering controls directly in the header
   ImGui::Separator();
@@ -728,8 +731,12 @@ void TimeAndSalesPanel::render_trade_size_histogram() {
       }
 
       // Plot the histogram bars
+      // Bars were drawn in the default dark bar color on a dark plot =
+      // invisible despite fitted axes. Force the accent fill.
+      ImPlot::PushStyleColor(ImPlotCol_Fill, ImVec4(0.0f, 0.9f, 0.4f, 0.55f));
       ImPlot::PlotBars("Counts", x_positions.data(), hist_counts.data(),
                        static_cast<int>(histogram.size()), 0.8);
+      ImPlot::PopStyleColor();
 
       ImPlot::EndPlot();
     }
@@ -1235,6 +1242,13 @@ void TimeAndSalesPanel::updateTradePaceHistory() {
   if (cached_trades_.empty()) {
     return;
   }
+  // 1 Hz cadence (wall clock: trade timestamps freeze when the tape is
+  // quiet). 50 samples at1/s ≈ 50s of real 1-minute-pace dynamics.
+  const auto now_clk = std::chrono::steady_clock::now();
+  if (now_clk - pace_last_sample_ < std::chrono::seconds(1)) {
+    return;
+  }
+  pace_last_sample_ = now_clk;
 
   // Calculate current trades per minute for each time window
   double tpm_1min =
@@ -1292,43 +1306,80 @@ void TimeAndSalesPanel::renderTradePaceChart() {
   std::vector<double> tpm_15min_values;
 
   for (size_t i = start_idx; i < trade_pace_1min_history_.size(); ++i) {
-    // Normalize timestamps for the plot (relative to the first shown point)
-    double normalized_time = static_cast<double>(trade_pace_1min_history_[i].timestamp -
-                                                 trade_pace_1min_history_[start_idx].timestamp) /
-                             1000000.0;  // Convert to seconds
-    timestamps.push_back(normalized_time);
+    // Index-based x: samples are taken per frame and often share the SAME
+    // newest-trade timestamp — µs-deltas collapsed every line onto a point
+    // at x=0, so the pace chart rendered as an empty grid.
+    timestamps.push_back(static_cast<double>(i - start_idx));
 
     tpm_1min_values.push_back(trade_pace_1min_history_[i].trades_per_minute);
     tpm_5min_values.push_back(trade_pace_5min_history_[i].trades_per_minute);
     tpm_15min_values.push_back(trade_pace_15min_history_[i].trades_per_minute);
   }
-
   // Create a small plot area in the header
-  if (ImGui::BeginChild("TradePaceChartArea", ImVec2(0, 80), true)) {
-    if (ImPlot::BeginPlot(plot_title, ImVec2(-1, -1),
+  // Sparkline geometry (the old "axis sliver" root): with a bordered
+  // 30px child the x-ticks (~13px) + frame consumed the ENTIRE plot
+  // interior — ImPlot drew axes but no line could exist in ~0px
+  // (verified: 0 red pixels with data in [3020..8497]). The strip is a
+  // sparkline now: no x tick marks/labels, no child border → a 26px
+  // child yields a ~24px interior. Reserve the rest for the trade table.
+  const float pace_h = std::clamp(ImGui::GetContentRegionAvail().y - 95.0f, 26.0f, 60.0f);
+  if (ImGui::BeginChild("TradePaceChartArea", ImVec2(0, pace_h), false)) {
+    // EXPLICIT pixel size: ImVec2(-1,-1) made ImPlot size the plot ~150px
+    // tall inside the 26px child (measured child_scrollmax=124) — the line
+    // was drawn below the visible slice while only the top y-ticks showed:
+    // the real "axis sliver" all along. Explicit = scrollmax 0 (verified in
+    // the null-backend harness).
+    const ImVec2 plot_sz(ImGui::GetContentRegionAvail().x, pace_h);
+    if (ImPlot::BeginPlot(plot_title, plot_sz,
                           ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect)) {
-      ImPlot::SetupAxes(nullptr, nullptr, ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+      // BOTH axes need AutoFit: X defaulted to 0..1 while the (index-based)
+      // points span 0..49 — every line was clipped to a sliver at x=0.
+      ImPlot::SetupAxes(nullptr, nullptr,
+                        ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_NoTickMarks |
+                            ImPlotAxisFlags_NoTickLabels,
+                        ImPlotAxisFlags_AutoFit);
+      // FORCED limits (ImPlotCond_Always, not the ignored Once — see the
+      // FootprintPanel force-ones): the autofit on this ImPlot build
+      // produced a window that excluded the series (ticks 5500/6000 while
+      // the data spanned [2470..6005] → line fell outside and drew
+      // nothing). Explicit data-range limits remove the guesswork.
+      if (!tpm_1min_values.empty()) {
+        double ymin = tpm_1min_values.front(), ymax = ymin;
+        for (double v : tpm_1min_values) {
+          ymin = std::min(ymin, v);
+          ymax = std::max(ymax, v);
+        }
+        const double ypad = std::max(1.0, (ymax - ymin) * 0.08);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, ymin - ypad, ymax + ypad, ImPlotCond_Always);
+        ImPlot::SetupAxisLimits(ImAxis_X1, -0.5,
+                                std::max(1.0, (double)timestamps.size() - 0.5),
+                                ImPlotCond_Always);
+      }
 
       // Plot the three different time windows
+      // Plot the three different time windows
       if (!tpm_1min_values.empty()) {
-        // ImPlot::SetNextLineStyle(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), 1.0f);  // Red for 1min
-        ImPlot::PlotLine("1 Min", timestamps.data(), tpm_1min_values.data(),
-                         static_cast<int>(timestamps.size()));
+        // DIRECT drawlist instead of ImPlot::PlotLine: the ImPlot ITEM
+        // produces healthy red vertices (verified: spread x559..912, sane
+        // clip, font texture, valid cmd) that NEVER reach the framebuffer
+        // in this app — while every direct-AddLine/AddRect path (grid,
+        // chart candles, footprint cells, step-profile POC) rasterizes.
+        // PlotToPixels is legal inside BeginPlot (crosshair fixes rely on
+        // it), and AddLine rides the exact pipeline the visible grid uses.
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImU32 line_col = IM_COL32(255, 60, 60, 255);
+        for (size_t i = 1; i < timestamps.size(); ++i) {
+          const ImVec2 a = ImPlot::PlotToPixels(timestamps[i - 1], tpm_1min_values[i - 1]);
+          const ImVec2 b = ImPlot::PlotToPixels(timestamps[i], tpm_1min_values[i]);
+          dl->AddLine(a, b, line_col, 1.5f);
+        }
       }
 
-      if (!tpm_5min_values.empty()) {
-        // ImPlot::SetNextLineStyle(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), 1.0f);  // Green for 5min
-        ImPlot::PlotLine("5 Min", timestamps.data(), tpm_5min_values.data(),
-                         static_cast<int>(timestamps.size()));
-      }
+      // ONLY the live 1-min series is plotted: the flat 5m/15m series
+      // (~400s-range values) stretched the Y autofit and pinned the live
+      // line to the bottom edge — the pace chart looked empty.
 
-      if (!tpm_15min_values.empty()) {
-        // ImPlot::SetNextLineStyle(ImVec4(0.0f, 0.0f, 1.0f, 1.0f), 1.0f);  // Blue for 15min
-        ImPlot::PlotLine("15 Min", timestamps.data(), tpm_15min_values.data(),
-                         static_cast<int>(timestamps.size()));
-      }
-
-      ImPlot::EndPlot();
+    ImPlot::EndPlot();
     }
   }
   ImGui::EndChild();

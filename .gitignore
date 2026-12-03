@@ -40,6 +40,7 @@ out/
 dist/
 bt/
 candles/
+optuna/
 
 
 # ===== Data / artifacts =====
@@ -140,3 +141,5 @@ results/batch/batch_20260830_185039.json
 results/batch/batch_20260830_184242.json
 Examples/Backtest_Bulk_1m_3Y.py
 quantresearcher.txt
+PLAN-*
+dependencies/ccapi/example/src/market_data_collector/Iris.png

@@ -1,4 +1,6 @@
-#include "components/dom_surface_panel.hpp"
+#include "../../include/components/dom_surface_panel.hpp"
+#include <unordered_set>
+#include <cstring>
 
 #include <algorithm>
 #include <array>
@@ -27,6 +29,9 @@ DomSurfacePanel::~DomSurfacePanel() {
   if (subscription_id_ > 0 && processor_) {
     processor_->unsubscribe(subscription_id_);
   }
+  if (trade_subscription_id_ > 0 && processor_) {
+    processor_->unsubscribe(trade_subscription_id_);
+  }
 }
 
 void DomSurfacePanel::setSymbol(uint32_t symbol_id) {
@@ -35,6 +40,10 @@ void DomSurfacePanel::setSymbol(uint32_t symbol_id) {
   if (subscription_id_ > 0) {
     processor_->unsubscribe(subscription_id_);
     subscription_id_ = 0;
+  }
+  if (trade_subscription_id_ > 0 && processor_) {
+    processor_->unsubscribe(trade_subscription_id_);
+    trade_subscription_id_ = 0;
   }
 
   current_symbol_id_ = symbol_id;
@@ -48,10 +57,11 @@ void DomSurfacePanel::setSymbol(uint32_t symbol_id) {
                               });
     
     // Also subscribe to trade updates for trade bubbles
-    processor_->subscribe(symbol_id, RenderEngine::NotificationType::TRADE,
-                          [this](uint32_t sym, RenderEngine::NotificationType type) {
-                            this->onDataUpdate(sym, type);
-                          });
+    trade_subscription_id_ =
+        processor_->subscribe(symbol_id, RenderEngine::NotificationType::TRADE,
+                              [this](uint32_t sym, RenderEngine::NotificationType type) {
+                                this->onDataUpdate(sym, type);
+                              });
   }
 
   // Clear existing data to prevent mixing symbols
@@ -65,10 +75,11 @@ void DomSurfacePanel::setSymbol(uint32_t symbol_id) {
 
 void DomSurfacePanel::onDataUpdate(uint32_t symbol_id, RenderEngine::NotificationType type) {
   if (symbol_id == current_symbol_id_) {
-    if (type == RenderEngine::NotificationType::TRADE) {
-      // For trade updates, we'll update trade bubbles specifically
-      updateTradeBubbles();
-    }
+    // Workers must NOT mutate UI containers: two workers inside
+    // processRecentTrades concurrently double-freed trade_bubbles_
+    // (SIGABRT core 2494163). render() already rebuilds bubbles,
+    // heatmap and markers on the render thread via consumeDirty().
+    (void)type;
     markDirty();
   }
 }
@@ -76,18 +87,14 @@ void DomSurfacePanel::onDataUpdate(uint32_t symbol_id, RenderEngine::Notificatio
 void DomSurfacePanel::updateTradeBubbles() {
   if (current_symbol_id_ == 0 || !processor_) return;
 
-  // Get recent trades for the current symbol
   auto analytics = processor_->getSymbolAnalytics(current_symbol_id_);
-  
-  // Process recent trades to create trade bubbles
-  processRecentTrades();
+  // ONE analytics copy per prep call (was: two full copies — this one was
+  // fetched and discarded, processRecentTrades fetched again).
+  processRecentTrades(analytics);
 }
 
-void DomSurfacePanel::processRecentTrades() {
+void DomSurfacePanel::processRecentTrades(const RenderEngine::SymbolAnalytics& analytics) {
   if (current_symbol_id_ == 0 || !processor_) return;
-
-  // Get symbol analytics which contains recent trades
-  auto analytics = processor_->getSymbolAnalytics(current_symbol_id_);
 
   // Find max volume for scaling purposes across all recent trades
   double current_max_volume = max_trade_volume_;
@@ -97,6 +104,27 @@ void DomSurfacePanel::processRecentTrades() {
     }
   }
   max_trade_volume_ = current_max_volume;
+
+  // DEDUPE via key-set: the old nested loop compared every trade against
+  // every existing bubble — O(trades × bubbles) ≈ 10k × 2k ≈ 20M
+  // comparisons per prep call = the 4-6ms DOM Depth [RSPIKE] spikes under
+  // live trade load. Set = O(n + m).
+  auto key_of = [](uint64_t ts, double price, double vol) -> uint64_t {
+    auto bits = [](double d) {
+      uint64_t u;
+      std::memcpy(&u, &d, sizeof(u));
+      return u;
+    };
+    uint64_t h = ts;
+    h ^= bits(price) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= bits(vol) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  };
+  std::unordered_set<uint64_t> seen;
+  seen.reserve(trade_bubbles_.size() * 2 + 16);
+  for (const auto& bubble : trade_bubbles_) {
+    seen.insert(key_of(static_cast<uint64_t>(bubble.timestamp), bubble.y, bubble.volume));
+  }
 
   // Create trade bubbles for each recent trade that's not already in our list
   for (const auto& trade : analytics.recent_trades) {
@@ -112,18 +140,9 @@ void DomSurfacePanel::processRecentTrades() {
 
     // Only add bubble if within view
     if (x_pos >= bounds_min_[0] && x_pos <= bounds_max_[0]) {
-      // Check if we already have this trade in our bubbles to avoid duplicates
-      bool exists = false;
-      for (const auto& bubble : trade_bubbles_) {
-        if (bubble.timestamp == trade.timestamp && 
-            std::abs(bubble.y - trade.price) < 0.0001 && 
-            std::abs(bubble.volume - trade.size) < 0.0001) {
-          exists = true;
-          break;
-        }
-      }
-
-      if (!exists) {
+      const uint64_t key = key_of(trade.timestamp, trade.price, trade.size);
+      if (!seen.count(key)) {
+        seen.insert(key);
         TradeBubble bubble(x_pos, trade.price, trade.size, trade.price, trade.is_buy, trade.timestamp);
         bubble.radius = calculateBubbleRadius(trade.size);
         trade_bubbles_.push_back(bubble);
@@ -207,8 +226,12 @@ void DomSurfacePanel::renderTradeBubbles() {
 void DomSurfacePanel::updateHeatmapData() {
   if (current_symbol_id_ == 0 || !processor_) return;
 
-  // Request ALL available orderbook history (0 = no limit)
-  auto history = processor_->getHistoricalOrderbooks(current_symbol_id_, 0);
+  // Cap at the panel's X-axis depth: 0 = NO limit copied the ENTIRE
+  // recent_orderbooks deque (each snapshot with full bids/asks vectors)
+  // on every dirty call (~800/s at live book rate) — the measured
+  // 81-427ms/120f RPROF bursts.
+  auto history = processor_->getHistoricalOrderbooks(current_symbol_id_,
+                                                     static_cast<size_t>(history_depth_));
   if (history.empty()) return;
 
   // Calculate History Timestamps
@@ -550,14 +573,34 @@ void DomSurfacePanel::renderLargeOrderMarkers() {
 
 void DomSurfacePanel::render() {
   if (consumeDirty()) {
-    updateHeatmapData();
-    updateLargeOrderMarkers();
-    updateTradeBubbles();  // Update trade bubbles
-
-    // Update persistent levels if we have current orderbook data
-    auto orderbook_opt = processor_ ? processor_->getOrderbookData(current_symbol_id_) : std::nullopt;
-    if (orderbook_opt) {
-      updatePersistentLevels(*orderbook_opt);
+    // consumeDirty() fires at book-rate (~800/s); each prep task runs at
+    // its own 250ms clock with phase offsets (+0/+80/+160ms): the old
+    // single-cadence version piled ALL FOUR tasks into ONE frame every
+    // 150ms → DOM Depth render+prep summed to 3.6-6.7ms in that frame
+    // ([RSPIKE] top). Staggered, the worst frame carries one task ≈≤1.5ms.
+    // Dirty flags stay drained every call.
+    static auto t_heat = std::chrono::steady_clock::time_point{};
+    static auto t_mark =
+        std::chrono::steady_clock::time_point{} + std::chrono::milliseconds(80);
+    static auto t_pers =
+        std::chrono::steady_clock::time_point{} + std::chrono::milliseconds(160);
+    const auto s_now = std::chrono::steady_clock::now();
+    if (s_now - t_heat >= std::chrono::milliseconds(250)) {
+      t_heat = s_now;
+      updateHeatmapData();
+    }
+    if (s_now - t_mark >= std::chrono::milliseconds(250)) {
+      t_mark = s_now;
+      updateLargeOrderMarkers();
+      updateTradeBubbles();  // Update trade bubbles
+    }
+    if (s_now - t_pers >= std::chrono::milliseconds(250)) {
+      t_pers = s_now;
+      auto orderbook_opt =
+          processor_ ? processor_->getOrderbookData(current_symbol_id_) : std::nullopt;
+      if (orderbook_opt) {
+        updatePersistentLevels(*orderbook_opt);
+      }
     }
   }
 

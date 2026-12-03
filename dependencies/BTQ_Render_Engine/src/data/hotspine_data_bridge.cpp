@@ -20,6 +20,11 @@
 
 namespace BTQuant {
 
+// Book-ring probe globals (see the [BOOKRING] log in sync_loop).
+uint64_t g_probe_id0 = 0;
+uint64_t g_probe_binance = 0;
+uint64_t g_probe_binance_main = 0;
+
 HotSpineDataBridge::HotSpineDataBridge(const std::string& shm_path) : shm_path_(shm_path) {
   // Load symbol registry from shared memory file
   SymbolRegistry::instance().load_from_file("/dev/shm/btquant_symbols.json");
@@ -139,6 +144,16 @@ std::span<const HotTrade> HotSpineDataBridge::getTradeBuffer() const {
   return std::span<const HotTrade>(trades_, header_->capacity);
 }
 
+uint64_t HotSpineDataBridge::tradeWriteIndex() const {
+  if (!header_) return 0;
+  return __atomic_load_n(&header_->write_index, __ATOMIC_ACQUIRE);
+}
+
+uint64_t HotSpineDataBridge::bookWriteIndex() const {
+  if (!header_) return 0;
+  return __atomic_load_n(&header_->orderbook_write_index, __ATOMIC_ACQUIRE);
+}
+
 std::span<const HotOrderbookSnapshot> HotSpineDataBridge::getBookBuffer() const {
   if (!books_ || !header_) return {};
   return std::span<const HotOrderbookSnapshot>(books_, header_->orderbook_capacity);
@@ -195,15 +210,20 @@ void HotSpineDataBridge::sync_shm() {
   // This ensures we have all available historical data
   uint64_t last_read = last_read_idx_.load(std::memory_order_acquire);
   if (last_read == 0 && write_idx > 0) {
-    // For ring buffer: start at oldest valid position
-    if (write_idx > capacity) {
-      last_read = write_idx - capacity;  // Buffer wrapped, start at oldest
-    } else {
-      last_read = 0;  // Buffer not full, process from beginning
-    }
+    uint64_t full_start = (write_idx > capacity) ? write_idx - capacity : 0;
+    // FRESHNESS-FIRST: keep only the newest LIVE_MARGIN trades of the
+    // ring. The full backlog (measured: 904k items ≈ 107 MB) monopolized
+    // the trade lane for ~165s at 5.5k trades/s worker throughput and
+    // pushed every live orderbook message behind it. History beyond this
+    // margin has no live consumer — chart history comes from chart
+    // backfill, not from the trade pipeline.
+    const uint64_t LIVE_MARGIN = 50000;
+    uint64_t fresh = (write_idx > LIVE_MARGIN) ? write_idx - LIVE_MARGIN : 0;
+    last_read = (full_start > fresh) ? full_start : fresh;
     last_read_idx_.store(last_read, std::memory_order_release);
     BTQ_LOG_INFO(
-        std::format("Processing full ring buffer. Start: {} End: {}", last_read, write_idx));
+        std::format("Trade catch-up truncated: start={} end={} skipped={}", last_read, write_idx,
+                    last_read - full_start));
   }
 
   // Periodic debug: Show sync progress every 5 seconds
@@ -309,6 +329,25 @@ void HotSpineDataBridge::sync_shm() {
   // Process ALL available orderbooks in the buffer
   while (last_book_read < book_write_idx) {
     const HotOrderbookSnapshot& snap = books_[last_book_read % book_capacity];
+    {
+      extern uint64_t g_probe_id0, g_probe_binance;  // defined below
+      extern uint64_t g_probe_binance_main;
+      if (snap.symbol_id == 0) ++g_probe_id0;
+      else if (snap.symbol_id == 1455297074u) ++g_probe_binance;
+      else if (snap.symbol_id == 4179764808u) {
+        ++g_probe_binance_main;
+        static bool dumped = false;
+        if (!dumped && snap.bids_count > 0) {
+          dumped = true;
+          BTQ_LOG_INFO(std::format(
+              "[OB-SHAPE] 4179764808 bids={} asks={} b0p={} b0s={} bNp={} ts={}",
+              (int)snap.bids_count, (int)snap.asks_count, snap.bids[0].price,
+              snap.bids[0].size,
+              snap.bids[snap.bids_count > 0 ? snap.bids_count - 1 : 0].price,
+              snap.ts_exchange));
+        }
+      }
+    }
 
     // LOG snapshots occasionally to verify data is arriving
     static uint64_t snap_processed = 0;
@@ -342,7 +381,7 @@ void HotSpineDataBridge::sync_shm() {
     update.timestamp = final_timestamp;
 
     // Konvertiere Orderbook-Ebenen
-    int safe_bids_count = std::min((int)snap.bids_count, 200);
+    int safe_bids_count = std::min((int)snap.bids_count, (int)std::tuple_size<decltype(snap.bids)>::value);
     for (int i = 0; i < safe_bids_count; ++i) {
       if (snap.bids[i].price <= 0 || snap.bids[i].size <= 0) continue;
 
@@ -352,7 +391,7 @@ void HotSpineDataBridge::sync_shm() {
       update.bids.push_back(level);
     }
 
-    int safe_asks_count = std::min((int)snap.asks_count, 200);
+    int safe_asks_count = std::min((int)snap.asks_count, (int)std::tuple_size<decltype(snap.asks)>::value);
     for (int i = 0; i < safe_asks_count; ++i) {
       if (snap.asks[i].price <= 0 || snap.asks[i].size <= 0) continue;
 
@@ -364,6 +403,22 @@ void HotSpineDataBridge::sync_shm() {
 
     data_processor_->processOrderbookUpdate(update);
     last_book_read++;
+  }
+
+  {
+    // One-shot-per-2s ring histogram: which ids actually flow through the
+    // SHM book ring? (Binance books vanished from the ring tail while the
+    // feeder still counted them — this separates SHM-write vs app-read.)
+    static int64_t probe_last_log = 0;
+    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+    if (now_ms - probe_last_log > 2000) {
+      probe_last_log = now_ms;
+      BTQ_LOG_INFO(std::format(
+          "[BOOKRING] read_idx={} id0_skips={} bybit1455297074={} binance4179={}",
+          last_book_read, g_probe_id0, g_probe_binance, g_probe_binance_main));
+    }
   }
 
   // Update Reader Index

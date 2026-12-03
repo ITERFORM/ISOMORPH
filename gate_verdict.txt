@@ -1,0 +1,8 @@
+[A] ccxt fetched live 4320 1h bars; parquet feed 4319 rows; last bar == now-<=2h OK
+[B] SMA bias: 0 bars differ >1e-9 (worst rel diff 0.000); bt last vals 83372.57/84276.98
+[C] up/dn crosses fired 154 (numpy) vs orders executed 77 (bt)
+[C][WARN] 154 cross-fires vs 77 executed -> position-state absorption; inspect [D]
+[D] closed trades: 0
+[E] CLI-import identity: subprocess resolves to /home/alca/projects/PubBTQuant/dependencies/backtrader/__init__.py -> delivered tree? True
+============================================================
+VERDICT: PASS  gates_ok=[('A', True), ('B', True), ('C', True), ('D', True), ('E', True)]

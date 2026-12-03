@@ -13,12 +13,32 @@
         {
             "name": "binance",
             "symbols": [
-                "DOGEUSDT",
-                "ADAUSDT",
                 "BTCUSDT",
-                "BNBUSDT",
+                "USDCUSDT",
                 "ETHUSDT",
-                "SOLUSDT"
+                "SOLUSDT",
+                "ZECUSDT",
+                "USD1USDT",
+                "XRPUSDT",
+                "BNBUSDT",
+                "NEARUSDT",
+                "SOXLBUSDT",
+                "WLFIUSDT",
+                "HYPEUSDT",
+                "RLUSDUSDT",
+                "UUSDT",
+                "TRXUSDT",
+                "PEPEUSDT",
+                "DOGEUSDT",
+                "OPUSDT",
+                "UNIUSDT",
+                "LINKUSDT",
+                "SUIUSDT",
+                "TAOUSDT",
+                "ONDOUSDT",
+                "ADAUSDT",
+                "ENAUSDT",
+                "PORTALUSDT"
             ],
             "channels": [
                 "TRADE",
@@ -29,12 +49,19 @@
         {
             "name": "bybit",
             "symbols": [
-                "DOGEUSDT",
-                "ADAUSDT",
                 "BTCUSDT",
-                "BNBUSDT",
                 "ETHUSDT",
-                "SOLUSDT"
+                "USDCUSDT",
+                "SOLUSDT",
+                "AAVEUSDT",
+                "USD1USDT",
+                "HYPEUSDT",
+                "RLUSDUSDT",
+                "LINKUSDT",
+                "ASTERUSDT",
+                "XRPUSDT",
+                "BBSOLUSDT",
+                "WLFIUSDT"
             ],
             "channels": [
                 "TRADE",
@@ -45,12 +72,112 @@
         {
             "name": "okx",
             "symbols": [
-                "DOGE-USDT",
-                "ADA-USDT",
                 "BTC-USDT",
-                "BNB-USDT",
                 "ETH-USDT",
-                "SOL-USDT"
+                "USDC-USDT",
+                "ZEC-USDT",
+                "SOL-USDT",
+                "HYPE-USDT",
+                "PEPE-USDT",
+                "XRP-USDT",
+                "WLFI-USDT",
+                "DOGE-USDT",
+                "NEAR-USDT"
+            ],
+            "channels": [
+                "TRADE",
+                "MARKET_DEPTH"
+            ],
+            "market_type": "spot"
+        },
+        {
+            "name": "gateio",
+            "symbols": [
+                "BTC_USDT",
+                "ETH_USDT",
+                "EVAA_USDT",
+                "SOL_USDT",
+                "USDC_USDT",
+                "XRP_USDT",
+                "HYPE_USDT",
+                "ZEC_USDT",
+                "AKE_USDT",
+                "DOGE_USDT",
+                "NEAR_USDT",
+                "LINK_USDT",
+                "AAVE_USDT",
+                "PEPE_USDT",
+                "USD1_USDT",
+                "WLFI_USDT"
+            ],
+            "channels": [
+                "TRADE",
+                "MARKET_DEPTH"
+            ],
+            "market_type": "spot"
+        },
+        {
+            "name": "kucoin",
+            "symbols": [
+                "BTC-USDT",
+                "ETH-USDT",
+                "EVAA-USDT",
+                "SOL-USDT",
+                "ZEC-USDT",
+                "XRP-USDT",
+                "NEAR-USDT",
+                "DOGE-USDT",
+                "PEPE-USDT",
+                "BNB-USDT"
+            ],
+            "channels": [
+                "TRADE",
+                "MARKET_DEPTH"
+            ],
+            "market_type": "spot"
+        },
+        {
+            "name": "bitget",
+            "symbols": [
+                "BTCUSDT",
+                "ETHUSDT",
+                "SOLUSDT",
+                "XRPUSDT",
+                "USDCUSDT",
+                "EVAAUSDT",
+                "ONDOUSDT",
+                "ZECUSDT",
+                "HYPEUSDT",
+                "OPUSDT"
+            ],
+            "channels": [
+                "TRADE",
+                "MARKET_DEPTH"
+            ],
+            "market_type": "spot"
+        },
+        {
+            "name": "whitebit",
+            "symbols": [
+                "BTC_USDT",
+                "ETH_USDT",
+                "SOL_USDT",
+                "XRP_USDT",
+                "HYPE_USDT"
+            ],
+            "channels": [
+                "TRADE",
+                "MARKET_DEPTH"
+            ],
+            "market_type": "spot"
+        },
+        {
+            "name": "huobi",
+            "symbols": [
+                "ethusdt",
+                "btcusdt",
+                "dogeusdt",
+                "zecusdt"
             ],
             "channels": [
                 "TRADE",
@@ -65,7 +192,7 @@
     "flush_interval_ms": 1000,
     "stats_report_interval_s": 10,
     "enable_mssql": true,
-    "enable_exclusive_hotspine": true,
+    "enable_exclusive_hotspine": false,
     "parallel_settings": {
         "num_worker_threads": 16
     },

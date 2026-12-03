@@ -48,13 +48,21 @@ struct VulkanDashboardConfig {
 
   // Performance targets
   uint32_t target_fps = 144;         // Higher target FPS for sub-second charts
+  // Present mode: false = tiefste Eingabelatenz (IMMEDIATE, ungebremst —
+  // Standard für Trading-UIs, Risse bei Bedarf innehaltend);
+  // true = VSync (MAILBOX bevorzugt, sonst FIFO). War zuvor unverdrahtet:
+  // die Config-Flag lag tot im state.ini und die Swapchain zwang FIFO/60Hz.
+  bool vsync = false;
   uint32_t max_ui_elements = 500;    // Reduce UI element count for performance
   float max_data_latency_ms = 0.5f;  // Lower latency target
 
   // Memory configuration (increased for higher data rates)
-  size_t vertex_pool_size = 128 * 1024 * 1024;  // 128MB
-  size_t uniform_pool_size = 32 * 1024 * 1024;  // 32MB
-  size_t storage_pool_size = 64 * 1024 * 1024;  // 64MB
+  // Halved under the standing VRAM regime (limbo holds ~14.7 GiB of a
+  // 16 GiB card):224 MB of upfront pools lost every cold start to alloc
+  // storms. Progressive halving (MemoryPool) stays as the safety net.
+  size_t vertex_pool_size = 64 * 1024 * 1024;   // 64MB
+  size_t uniform_pool_size = 16 * 1024 * 1024;  // 16MB
+  size_t storage_pool_size = 32 * 1024 * 1024;  // 32MB
 
   // HotSpine integration
   std::string shm_name = "/btquant_hotspine";
@@ -333,7 +341,13 @@ class VulkanCore {
   VkFormat find_depth_format();
 
   // Cleanup helpers
+ public:
+  // Public: VulkanDashboard::shutdown() must destroy device/surface/instance
+  // while GLFW's X connection is still alive — teardown after glfwTerminate()
+  // double-frees inside the NVIDIA stack. Idempotent: handles are nulled, so
+  // ~VulkanCore's second call is a no-op.
   void cleanup();
+ private:
   void cleanup_swapchain();
 
   // ImGui resources

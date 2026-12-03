@@ -45,7 +45,7 @@ from .timer import Timer
 # Defined here to make it pickable. Ideally it could be defined inside Cerebro
 
 from .version import ptu
-ptu()
+ptu()  # no-op unless BTQ_PTU=1 on a tty — see version._ptu_enabled
 class OptReturn(object):
     def __init__(self, params, **kwargs):
         self.p = self.params = params

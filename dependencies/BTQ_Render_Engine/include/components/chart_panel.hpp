@@ -55,7 +55,7 @@ struct IndicatorConfig {
   // ATR configuration
   bool show_atr = false;
 
-  bool show_volume_profile = true;
+  bool show_volume_profile = false;  // noisy candle mini-bars; opt-in via toolbar
   bool show_fibonacci = false;
   bool show_crosshair_info = true;
 
@@ -160,7 +160,11 @@ class ChartPanel : public PanelBase {
   void initialize() override;
 
   // Chart-specific methods
-  void set_symbol(const std::string& symbol, const std::string& exchange = "Binance");
+  // notify=false: called BY the global fan-out — must not fire the
+  // change callback back into PanelManager (re-resolving the name there
+  // could re-pick a different exchange and hijack the global symbol).
+  void set_symbol(const std::string& symbol, const std::string& exchange = "Binance",
+                  bool notify = true);
   void set_timeframe(RenderEngine::TimeFrame timeframe);
   uint32_t get_chart_id() const { return chart_id_; }
 
@@ -176,6 +180,21 @@ class ChartPanel : public PanelBase {
   void set_scroll_sync_callback(ScrollSyncCallback callback) {
     on_scroll_sync_ = std::move(callback);
   }
+
+  // Fired when the USER changes the symbol here (input committed with
+  // Enter); PanelManager turns it into the global selection so every
+  // panel follows — one symbol everywhere.
+  void set_symbol_change_callback(std::function<void(uint32_t, const std::string&)> cb) {
+    on_symbol_change_ = std::move(cb);
+  }
+  std::function<void(uint32_t, const std::string&)> on_symbol_change_;
+  // One getSymbolAnalytics copy per frame, shared by the cum/delta
+  // overlays (each used to copy the 10k-trade window on its own → +ms).
+  RenderEngine::SymbolAnalytics analytics_cache_;
+  int analytics_cache_frame_ = -1;
+  // Floating "Active Indicators" overlay: hidden by default (it used to
+  // pop open over other panels at a stale position).
+  bool show_indicator_overlay_ = false;
 
   // Set associated time statistics panel for synchronization
   void set_associated_time_stats_panel(TimeStatisticsPanel* time_stats_panel) {
@@ -224,7 +243,7 @@ class ChartPanel : public PanelBase {
   // Phase 7.4 TSC telemetry state (per-instance).
   double   tsc_freq_mhz_       = 0.0;
   uint64_t tsc_render_start_   = 0;
-  float auto_follow_window_ = 1000.0f;
+  float auto_follow_window_ = 180.0f;  // ~3 min at 1s — readable candles, not a caterpillar
   double last_view_min_ = 0.0;
   double last_view_max_ = 0.0;
   bool first_frame_ = true;
@@ -371,6 +390,8 @@ class ChartPanel : public PanelBase {
   void render_anchored_vwap_overlay(const ChartInstance& chart);
   void render_session_vwap_overlay(const ChartInstance& chart);
   void render_cumulative_delta_overlay(const ChartInstance& chart);
+  void render_cum_delta_real(const ChartInstance& chart);
+  void render_delta_overlay(const ChartInstance& chart);
   void create_anchored_vwap_at_time(uint64_t timestamp);
   // Indicator rendering methods
   void render_sma_lines(const ChartInstance& chart, size_t start_idx, size_t end_idx);
@@ -525,6 +546,7 @@ class ChartPanel : public PanelBase {
   
   // --- 3.1 Top Toolbar State ---
   char symbol_input_buffer_[32] = "BTC-USDT";  // Symbol lookup input buffer
+  std::string toolbar_synced_symbol_;  // last symbol_ pushed into the buffer
   int selected_timeframe_index_ = 9;  // Default: 1m (index in timeframe array)
   ChartStyle chart_style_ = ChartStyle::CANDLE;
   TradingMode trading_mode_ = TradingMode::MOUSE_TRADING;
@@ -553,8 +575,8 @@ class ChartPanel : public PanelBase {
   
   // --- 3.5 Bottom Toolbar State ---
   bool show_volume_profile_overlay_ = true;
-  bool show_delta_overlay_ = false;
-  bool show_cumulative_delta_overlay_ = false;
+  bool show_delta_overlay_ = true;
+  bool show_cumulative_delta_overlay_ = true;
   bool show_session_vwap_ = true;  // Session VWAP overlay toggle
 
   // --- Floating Toolbars Configuration ---

@@ -145,8 +145,8 @@ class HotOrderbookSnapshot(ctypes.Structure):
         symbol_id: Symbol ID (hash or mapping)
         bids_count: Number of bid levels
         asks_count: Number of ask levels
-        bids: Array of bid levels (max 20)
-        asks: Array of ask levels (max 20)
+        bids: Array of bid levels (max 64)
+        asks: Array of ask levels (max 64)
     """
     _fields_ = [
         ("ts_exchange", ctypes.c_uint64),
@@ -155,8 +155,8 @@ class HotOrderbookSnapshot(ctypes.Structure):
         ("bids_count", ctypes.c_uint8),
         ("asks_count", ctypes.c_uint8),
         ("padding", ctypes.c_uint8 * 2),
-        ("bids", HotOrderbookLevel * 20),  # Max 20 bid levels
-        ("asks", HotOrderbookLevel * 20),  # Max 20 ask levels
+        ("bids", HotOrderbookLevel * 64),  # Max 64 bid levels — unified contract
+        ("asks", HotOrderbookLevel * 64),  # Max 64 ask levels (hotspine_layout.hpp)
     ]
     
     def __repr__(self) -> str:
@@ -591,7 +591,7 @@ class HotSpineReader:
     TRADE_SIZE = ctypes.sizeof(HotTrade)
     ORDERBOOK_SIZE = ctypes.sizeof(HotOrderbookSnapshot)
     DEFAULT_CAPACITY = 1_000_000
-    DEFAULT_ORDERBOOK_CAPACITY = 100_000
+    DEFAULT_ORDERBOOK_CAPACITY = 50_000
     
     def __init__(
         self,

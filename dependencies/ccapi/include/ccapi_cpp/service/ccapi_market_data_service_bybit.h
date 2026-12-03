@@ -81,12 +81,13 @@ class MarketDataServiceBybit : public MarketDataService {
 
   std::vector<std::string> createSendStringList(std::shared_ptr<WsConnection> wsConnectionPtr) override {
     std::vector<std::string> sendStringList;
-    std::vector<std::string> exchangeSubscriptionIdList;
-    rj::Document document;
-    document.SetObject();
-    rj::Document::AllocatorType& allocator = document.GetAllocator();
-    document.AddMember("op", rj::Value("subscribe").Move(), allocator);
-    rj::Value args(rj::kArrayType);
+    // bybit v5 rejects subscribe payloads with more than 10 topics
+    // (ret_msg: "args size >10") — with >5 pairs × 2 fields the WHOLE
+    // subscribe died and bybit delivered nothing. Chunk into batches of 10;
+    // each chunk is its own document/req_id and keeps the ack bookkeeping
+    // (exchangeSubscriptionIdList per payload id) consistent.
+    constexpr size_t kMaxArgsPerRequest = 10;
+    std::vector<std::string> allSubscriptionIds;
     for (const auto& subscriptionListByChannelIdSymbolId : this->subscriptionListByConnectionIdChannelIdSymbolIdMap.at(wsConnectionPtr->id)) {
       auto channelId = subscriptionListByChannelIdSymbolId.first;
       for (const auto& subscriptionListByInstrument : subscriptionListByChannelIdSymbolId.second) {
@@ -103,22 +104,34 @@ class MarketDataServiceBybit : public MarketDataService {
         exchangeSubscriptionId.replace(exchangeSubscriptionId.find(toReplace), toReplace.length(), symbolId);
         this->channelIdSymbolIdByConnectionIdExchangeSubscriptionIdMap[wsConnectionPtr->id][exchangeSubscriptionId][CCAPI_CHANNEL_ID] = channelId;
         this->channelIdSymbolIdByConnectionIdExchangeSubscriptionIdMap[wsConnectionPtr->id][exchangeSubscriptionId][CCAPI_SYMBOL_ID] = symbolId;
-        args.PushBack(rj::Value(exchangeSubscriptionId.c_str(), allocator).Move(), allocator);
-        exchangeSubscriptionIdList.push_back(exchangeSubscriptionId);
+        allSubscriptionIds.push_back(exchangeSubscriptionId);
       }
     }
-    document.AddMember("args", args, allocator);
-    document.AddMember("req_id", rj::Value(std::to_string(this->exchangeJsonPayloadIdByConnectionIdMap[wsConnectionPtr->id]).c_str(), allocator).Move(),
-                       allocator);
-    this->exchangeSubscriptionIdListByConnectionIdExchangeJsonPayloadIdMap[wsConnectionPtr->id]
-                                                                          [this->exchangeJsonPayloadIdByConnectionIdMap[wsConnectionPtr->id]] =
-        exchangeSubscriptionIdList;
-    this->exchangeJsonPayloadIdByConnectionIdMap[wsConnectionPtr->id] += 1;
-    rj::StringBuffer stringBuffer;
-    rj::Writer<rj::StringBuffer> writer(stringBuffer);
-    document.Accept(writer);
-    std::string sendString = stringBuffer.GetString();
-    sendStringList.push_back(sendString);
+
+    for (size_t begin = 0; begin < allSubscriptionIds.size(); begin += kMaxArgsPerRequest) {
+      const size_t end = std::min(begin + kMaxArgsPerRequest, allSubscriptionIds.size());
+      const std::vector<std::string> chunk(allSubscriptionIds.begin() + begin,
+                                           allSubscriptionIds.begin() + end);
+      rj::Document document;
+      document.SetObject();
+      rj::Document::AllocatorType& allocator = document.GetAllocator();
+      document.AddMember("op", rj::Value("subscribe").Move(), allocator);
+      rj::Value args(rj::kArrayType);
+      for (const auto& id : chunk) {
+        args.PushBack(rj::Value(id.c_str(), allocator).Move(), allocator);
+      }
+      document.AddMember("args", args, allocator);
+      document.AddMember("req_id",
+                         rj::Value(std::to_string(this->exchangeJsonPayloadIdByConnectionIdMap[wsConnectionPtr->id]).c_str(), allocator).Move(),
+                         allocator);
+      this->exchangeSubscriptionIdListByConnectionIdExchangeJsonPayloadIdMap[wsConnectionPtr->id]
+                                                                          [this->exchangeJsonPayloadIdByConnectionIdMap[wsConnectionPtr->id]] = chunk;
+      this->exchangeJsonPayloadIdByConnectionIdMap[wsConnectionPtr->id] += 1;
+      rj::StringBuffer stringBuffer;
+      rj::Writer<rj::StringBuffer> writer(stringBuffer);
+      document.Accept(writer);
+      sendStringList.push_back(stringBuffer.GetString());
+    }
     return sendStringList;
   }
 

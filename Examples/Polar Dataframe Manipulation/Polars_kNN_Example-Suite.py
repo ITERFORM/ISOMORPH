@@ -280,4 +280,4 @@ class ML_Suite(BaseStrategy):
 
 
 from backtrader.utils.backtest import backtest
-backtest(ML_Suite, data, init_cash=1000, backtest=True, plot=True, quantstats=True, asset_name=f"{_coin}/USDT")
+backtest(ML_Suite, data, init_cash=1000, start_date="2026-08-01", end_date="2030-12-31", backtest=True, plot=True, quantstats=False, asset_name=f"{_coin}/USDT")

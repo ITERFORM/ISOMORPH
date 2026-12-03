@@ -41,6 +41,7 @@ std::expected<void, std::string> VulkanDashboard::initialize() {
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
   ImPlot::CreateContext();
+  std::println("[DBG] contexts created");
 
   ImGuiIO& io = ImGui::GetIO();
   io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
@@ -50,12 +51,15 @@ std::expected<void, std::string> VulkanDashboard::initialize() {
   // Style Definitions (Managed by ThemeManager) - Apply MMT Deep Void
   ThemeManager::getInstance().initialize();
   ThemeManager::getInstance().apply_unified_theme("Deep Void");
+  std::println("[DBG] theme applied");
 
   // 2. HW Layer Init
   init_window();
+  std::println("[DBG] window created");
 
   // Use the established VulkanCore initialization
   vulkan_core_ = std::make_unique<VulkanCore>(config_);
+  std::println("[DBG] vulkan_core constructed, initializing...");
   vulkan_core_->initialize(window_, width_, height_);
   std::println("[VulkanDashboard] Vulkan initialized.");
 
@@ -83,18 +87,11 @@ void VulkanDashboard::init_components() {
 
   workspace_ = std::make_unique<QuantWorkspaceComponent>(hotspine_bridge_, market_data_processor_);
 
-  // LAYOUT BOOTSTRAP - Load saved layout or apply default preset
-  if (auto* pm = workspace_->getPanelManager()) {
-    std::println("[VulkanDashboard] Loading layout...");
-    // Try to load saved layout first (load_layout returns void, so we just call it)
-    pm->load_layout("default_layout.json");
-    
-    // If no panels were loaded, apply default preset
-    if (pm->get_panel_count() == 0) {
-      std::println("[VulkanDashboard] No saved layout found, applying default preset...");
-      pm->apply_layout_preset(LayoutPreset::MODERN_TRADING);
-    }
-  }
+  // LAYOUT BOOTSTRAP: deliberately no auto-load and no preset here.
+  // main applies MODERN_TRADING exactly once after initialize()
+  // (clear_panels + preset). Auto-loading default_layout.json stacked
+  // stale overlapping panels on top of the preset — the "random trash
+  // on top" the operator saw. Manual File → Load Layout stays.
 
   // Register Hotkeys
   auto& im = InteractionManager::getInstance();
@@ -265,7 +262,19 @@ void VulkanDashboard::init_components() {
   }, "Remove Focused Panel", false, false, false); // Delete
 }
 
+// Sub-phase accumulators for the [PHASE] log: file scope so marks inside
+// early-return branches can accumulate; reset together with the print.
+static double g_phase_lob_ms = 0, g_phase_mprep_ms = 0, g_phase_comp_ms = 0;
+static double g_phase_wsupd_ms = 0, g_phase_widget_ms = 0;
+static double g_spike_upd_last = 0, g_spike_gui_last = 0;
+static double g_spike_poll_last = -1.0;
+static double ms_between(std::chrono::steady_clock::time_point a,
+                         std::chrono::steady_clock::time_point b) {
+  return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
 void VulkanDashboard::render_frame() {
+  const auto t0 = std::chrono::steady_clock::now();
   if (window_resized_) {
     vulkan_core_->recreate_swapchain(width_, height_);
     window_resized_ = false;
@@ -273,6 +282,7 @@ void VulkanDashboard::render_frame() {
 
   uint32_t imageIndex;
   VkResult result = vulkan_core_->PrepareFrame(imageIndex);
+  const auto s_acquire = std::chrono::steady_clock::now();
 
   if (result == VK_ERROR_OUT_OF_DATE_KHR) {
     vulkan_core_->recreate_swapchain(width_, height_);
@@ -290,10 +300,13 @@ void VulkanDashboard::render_frame() {
   // Dispatch compute before render pass while command buffer is open
   if (micro_renderer_) {
     pollDataToRenderer();
+    const auto s_lob = std::chrono::steady_clock::now();
+    g_spike_poll_last = ms_between(s_acquire, s_lob);
     if (auto result = micro_renderer_->prepare(); !result) {
       std::cout << "[VulkanDashboard] Micro renderer prepare failed: "
                 << RenderEngine::to_string(result.error()) << "\n";
     }
+    const auto s_mprep = std::chrono::steady_clock::now();
     micro_renderer_->executeCompute(vulkan_core_->get_current_command_buffer());
     VkMemoryBarrier barrier{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -302,15 +315,28 @@ void VulkanDashboard::render_frame() {
     vkCmdPipelineBarrier(vulkan_core_->get_current_command_buffer(),
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                          0, 1, &barrier, 0, nullptr, 0, nullptr);
+    const auto s_compute = std::chrono::steady_clock::now();
+    // (Werte über File-Scope an die [PHASE]-Ausgabe weiterreichen)
+    g_phase_lob_ms   += ms_between(s_acquire, s_lob);
+    g_phase_mprep_ms += ms_between(s_lob, s_mprep);
+    g_phase_comp_ms  += ms_between(s_mprep, s_compute);
   }
 
+  const auto t1 = std::chrono::steady_clock::now();
   // Process updates and UI
   float dt = vulkan_core_->get_frame_time_ms() / 1000.0f;
   if (workspace_) {
     workspace_->update(dt);
+    const auto s_upd = std::chrono::steady_clock::now();
     workspace_->render_gui();
+    const auto s_gui = std::chrono::steady_clock::now();
+    g_phase_wsupd_ms  += ms_between(t1, s_upd);
+    g_phase_widget_ms += ms_between(s_upd, s_gui);
+    g_spike_upd_last = ms_between(t1, s_upd);
+    g_spike_gui_last = ms_between(s_upd, s_gui);
   }
 
+  const auto t2 = std::chrono::steady_clock::now();
   // Finalize ImGui and Record Graphics commands
   ImGui::Render();
 
@@ -319,9 +345,54 @@ void VulkanDashboard::render_frame() {
       micro_renderer_->executeGraphics(cmd);
     }
   });
+  const auto t3 = std::chrono::steady_clock::now();
   vulkan_core_->PresentFrame(imageIndex);
-}
+  const auto t4 = std::chrono::steady_clock::now();
 
+  // [SPIKE]: permanent budget-violation watcher — silent while healthy,
+  // attributes every >9ms frame to its phase, ≤1 line/s (never goes
+  // blind: no print cap; the TEMP version's cap40 hid later spikes).
+  {
+    static auto last_spike_print = std::chrono::steady_clock::time_point{};
+    auto sp_ms = [](auto a, auto b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const double sp_total = sp_ms(t0, t4);
+    if (sp_total > 11.0) {
+      const auto nowsp = std::chrono::steady_clock::now();
+      if (nowsp - last_spike_print > std::chrono::milliseconds(1000)) {
+        last_spike_print = nowsp;
+        std::cout << std::format(
+            "[SPIKE] total {:.1f} | acquire {:.1f} | poll {:.1f} | mid-rest {:.1f} | upd {:.1f} | "
+            "gui {:.1f} | record {:.1f} | present {:.1f} ms\n",
+            sp_total, sp_ms(t0, s_acquire), std::max(0.0, g_spike_poll_last),
+            sp_ms(s_acquire, t1) - std::max(0.0, g_spike_poll_last), g_spike_upd_last,
+            g_spike_gui_last, sp_ms(t2, t3), sp_ms(t3, t4));
+      }
+    }
+  }
+
+  // Phase-Attribution (same ~2s cadence as main's [PERF] line): decides
+ // whether "lag" is CPU (compute/ui_build/record) or the PRESENT wait.
+  static uint64_t phase_n = 0;
+  static double p_prep = 0, p_compute = 0, p_ui = 0, p_record = 0, p_present = 0;
+  auto ms = [](auto a, auto b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  p_prep += ms(t0, t1); p_compute += 0; p_ui += ms(t1, t2);
+  p_record += ms(t2, t3); p_present += ms(t3, t4);
+  if (++phase_n >= 288) {
+    std::cout << std::format(
+        "[PHASE] acquire+entry {:.2f} | lob_poll {:.2f} | micro_prep {:.2f} | compute {:.2f} | "
+        "ws_update {:.2f} | widgets {:.2f} | record {:.2f} | present {:.2f} ms (Ø/Fenster)\n",
+        p_prep / phase_n, g_phase_lob_ms / phase_n, g_phase_mprep_ms / phase_n,
+        g_phase_comp_ms / phase_n, g_phase_wsupd_ms / phase_n, g_phase_widget_ms / phase_n,
+        p_record / phase_n, p_present / phase_n);
+    phase_n = 0; p_prep = p_ui = p_record = p_present = 0;
+    g_phase_lob_ms = g_phase_mprep_ms = g_phase_comp_ms = 0;
+    g_phase_wsupd_ms = g_phase_widget_ms = 0;
+  }
+}
 void VulkanDashboard::handle_events() { glfwPollEvents(); }
 
 bool VulkanDashboard::should_close() const { return glfwWindowShouldClose(window_); }
@@ -340,11 +411,27 @@ void VulkanDashboard::shutdown() {
   }
 
   workspace_.reset();
+  // These are DIRECT members that unwind AFTER vulkan_core_ (reverse
+  // declaration order: sync/micro/timeline are declared at hpp:280-282,
+  // vulkan_core_ at 278) — once cleanup() below has destroyed the device,
+  // their destructors would call vkDestroySemaphore on an invalid device and
+  // abort. Reset them explicitly while the device is still alive.
+  micro_renderer_.reset();
+  sync_context_.reset();
+  timeline_semaphore_.reset();
 
   ImGui_ImplVulkan_Shutdown();
   ImGui_ImplGlfw_Shutdown();
   ImPlot::DestroyContext();
   ImGui::DestroyContext();
+
+  // Destroy Vulkan while GLFW's X connection is still alive: surface/device
+  // teardown after glfwTerminate() corrupts the heap inside the NVIDIA stack
+  // ("double free or corruption (!prev)" during vkDestroyDevice). The
+  // destructor's second cleanup() call is a no-op — handles are nulled.
+  if (vulkan_core_) {
+    vulkan_core_->cleanup();
+  }
 
   if (window_) {
     glfwDestroyWindow(window_);
@@ -376,20 +463,76 @@ void VulkanDashboard::pollDataToRenderer() {
   using namespace BTQuant::RenderEngine;
   if (!micro_renderer_ || !market_data_processor_) return;
 
-  uint32_t symbol_id = 0;
-  auto id_opt = SymbolRegistry::instance().get_symbol_id("Binance", active_symbol_);
-  if (!id_opt) {
-    auto all_symbols = SymbolRegistry::instance().get_all_symbols();
-    for (const auto& info : all_symbols) {
-      if (info.symbol == active_symbol_) { symbol_id = info.id; break; }
-    }
-  } else {
-    symbol_id = *id_opt;
+  // 10 Hz CADENCE: this path did a FULL SymbolAnalytics copy every frame
+  // (recent_trades10k + candles of ALL timeframes ≈1.5-2MB held under the
+  // shard shared_lock — reader-vs-writer contention at 800 books/s spiked
+  // this to 10-26ms and also spiked Time&Sales' own analytics copy) PLUS
+  // a std::map footprint-cluster rebuild over up-to10k trades per frame.
+  // The outputs (LOB push, trade stream, footprint clusters) feed the
+  // micro-renderer background grids —100ms latency is invisible there.
+  {
+    static auto last_poll = std::chrono::steady_clock::time_point{};
+    const auto now_poll = std::chrono::steady_clock::now();
+    if (now_poll - last_poll < std::chrono::milliseconds(100)) return;
+    last_poll = now_poll;
   }
+
+  // ONE symbol source: follow the panel manager's global selection.
+  // active_symbol_ was stuck at its "BTC-USDT" default forever (the
+  // dashboard-level setter was never called), so the LOB push resolved
+  // the ghost id and the orderbook panel waited forever on
+  // "Polling Data Processor...".
+  if (auto* pm = workspace_ ? workspace_->getPanelManager() : nullptr) {
+    const std::string& global_sym = pm->get_active_symbol_name();
+    if (!global_sym.empty() && global_sym != active_symbol_) {
+      active_symbol_ = global_sym;
+    }
+    // Drive the LOB push from the AUTHORITATIVE id, not a name lookup:
+    // name→id re-resolution picked a DIFFERENT "BTCUSDT" exchange
+    // (864635639 with a 15-level book) than the panels' active id
+    // (1455297074) — the orderbook panel then waited forever.
+    const uint32_t pm_id = pm->get_active_symbol_id();
+    if (pm_id != 0 && pm_id != cached_ob_symbol_id_) {
+      cached_ob_symbol_id_ = pm_id;
+      cached_ob_symbol_name_ = active_symbol_;
+      last_pushed_ob_ts_ = -1;
+    }
+  }
+
+  // Registry-Auflösung nur bei Symbolwechsel (vorher: pro Frame Lookup +
+  // Voll-Scan über alle registrierten Symbole).
+  if (active_symbol_ != cached_ob_symbol_name_) {
+    cached_ob_symbol_name_ = active_symbol_;
+    cached_ob_symbol_id_ = 0;
+    last_pushed_ob_ts_ = -1;
+    auto id_opt = SymbolRegistry::instance().get_symbol_id("Binance", active_symbol_);
+    if (!id_opt) {
+      for (const auto& info : SymbolRegistry::instance().get_all_symbols()) {
+        if (info.symbol == active_symbol_) { cached_ob_symbol_id_ = info.id; break; }
+      }
+    } else {
+      cached_ob_symbol_id_ = *id_opt;
+    }
+  }
+  const uint32_t symbol_id = cached_ob_symbol_id_;
   if (symbol_id == 0) return;
 
   auto analytics = market_data_processor_->getSymbolAnalytics(symbol_id);
+  {
+    static int64_t last_ms = 0;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+    if (now_ms - last_ms > 2000) {
+      last_ms = now_ms;
+      std::cout << std::format(
+          "[LOBPUSH] id={} last_ts={} pushed_ts={} cons_bids={} cons_asks={}\n",
+          symbol_id, analytics.last_update_time, last_pushed_ob_ts_,
+          analytics.consolidated_bids.size(), analytics.consolidated_asks.size());
+    }
+  }
   if (analytics.last_update_time == 0) return;
+  if (analytics.last_update_time == last_pushed_ob_ts_) return;  // kein neues Buch
 
   if (!analytics.consolidated_bids.empty() || !analytics.consolidated_asks.empty()) {
     OrderbookData ob;
@@ -401,6 +544,7 @@ void VulkanDashboard::pollDataToRenderer() {
     for (auto const& [price, size] : analytics.consolidated_asks)
       ob.asks.push_back(PriceLevel{price, size});
     micro_renderer_->updateLOBData(ob);
+    last_pushed_ob_ts_ = analytics.last_update_time;
   }
 
   if (!analytics.recent_trades.empty()) {

@@ -30,7 +30,7 @@ class PolarsData(bt.feed.DataBase):
             datetime_col = self.p.dataname.columns[0]
             self.p.dataname = self.p.dataname.sort(datetime_col)
     
-        self.colnames = self.p.dataname.columns
+        self.colnames = list(self.p.dataname.columns)
 
         self._colmapping = {}
         

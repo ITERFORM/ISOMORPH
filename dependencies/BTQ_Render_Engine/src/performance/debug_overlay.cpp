@@ -7,7 +7,7 @@
 #include "performance/debug_overlay.hpp"
 #include "../include/performance_monitor.hpp"
 #include "../include/performance/memory_tracker.hpp"
-#include "../src/imgui/imgui.h"
+#include <imgui.h>   // was the vendored src/imgui copy — one imgui per build (FetchContent)
 #include <sstream>
 #include <iomanip>
 #include <chrono>

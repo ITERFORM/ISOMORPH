@@ -114,79 +114,91 @@ void OrderbookPanel::set_symbol(uint32_t symbol_id, const std::string& symbol_na
 }
 
 void OrderbookPanel::update(float /*dt*/) {
-  // Request data update from data bridge
-  bridge_->sync();
+  // The bridge consumes both rings on its OWN sync thread — calling sync()
+  // here per frame re-introduced the double-sync churn the main loop already
+  // removed (see main_trading_terminal.cpp). Windowed scans below replace the
+  // old FULL-RING iterations: 1,000,000 trade slots (40 MB) + 50,000 book
+  // slots (105 MB) were scanned EVERY frame — the measured 3.2 ms ws_update
+  // hog behind "lagging as fuck".
+  if (!bridge_) return;
 
-  if (bridge_) {
-    // Process trades to update volume profile and order flow
-    auto trades = bridge_->getTradeBuffer();
-    // Simple linear scan. In production, use monotonic index or similar.
-    for (const auto& trade : trades) {
-      // Skip potential empty slots
-      if (trade.ts_local == 0) continue;
-
-      if (trade.ts_local > last_processed_trade_ts_ && trade.symbol_id == symbol_id_) {
-        auto& vol = volume_profile_[trade.price];
-        if (trade.side == 0)
-          vol.bought += trade.size;  // Buy
-        else
-          vol.sold += trade.size;  // Sell
-
-        // Track execution event for order flow
-        auto& activity = order_flow_activity_[trade.price];
-        activity.executions++;
-        activity.last_activity_ts = trade.ts_local;
-
-        if (trade.ts_local > last_processed_trade_ts_) {
-          last_processed_trade_ts_ = trade.ts_local;
+  // ---- Trades: nur neue Slots seit dem Cursor ----
+  {
+    const auto trades = bridge_->getTradeBuffer();
+    const uint64_t cap = trades.size();
+    if (cap > 0) {
+      const uint64_t write = bridge_->tradeWriteIndex() % cap;
+      uint64_t steps = (write + cap - scan_cursor_) % cap;
+      // Nach Pausen/Erststart höchstens 250k Slots/Frame aufholen
+      // (Normalfall: ~1-2 Slots/Frame bei 150 Trades/s ÷ 144 FPS).
+      const uint64_t budget = steps > 250000ULL ? 250000ULL : steps;
+      uint64_t idx = scan_cursor_;
+      for (uint64_t n = 0; n < budget; ++n) {
+        const HotTrade& trade = trades[idx];
+        idx = (idx + 1) % cap;
+        if (trade.ts_local == 0) continue;
+        if (trade.ts_local <= last_processed_trade_ts_) continue;
+        if (trade.symbol_id == symbol_id_) {
+          auto& vol = volume_profile_[trade.price];
+          if (trade.side == 0)
+            vol.bought += trade.size;
+          else
+            vol.sold += trade.size;
+          auto& activity = order_flow_activity_[trade.price];
+          activity.executions++;
+          activity.last_activity_ts = trade.ts_local;
         }
+        last_processed_trade_ts_ = trade.ts_local;   // globaler, monotoner
+                                                    // Local-TS-Wasserstand
       }
+      scan_cursor_ = idx;
     }
+  }
 
-    // Process orderbook snapshots to track additions and cancellations
-    auto books = bridge_->getBookBuffer();
-    for (const auto& book : books) {
-      if (book.ts_local == 0) continue;
-
-      if (book.ts_local > last_order_flow_update_ts_ && book.symbol_id == symbol_id_) {
-        // Get previous snapshot for comparison
-        auto prev_it = previous_snapshots_.find(book.symbol_id);
-        if (prev_it != previous_snapshots_.end()) {
-          // Compare current snapshot with previous to detect order flow events
-          detectOrderFlowEvents(book, prev_it->second);
+  // ---- Books: nur neue Snapshots seit dem Cursor ----
+  {
+    const auto books = bridge_->getBookBuffer();
+    const uint64_t cap = books.size();
+    if (cap > 0) {
+      const uint64_t write = bridge_->bookWriteIndex() % cap;
+      uint64_t steps = (write + cap - book_cursor_) % cap;
+      // 5000 Slots × 2112 B ≈ max 10 MB/Frame (Normalfall: ~0-10/Snapshots)
+      const uint64_t budget = steps > 5000ULL ? 5000ULL : steps;
+      uint64_t idx = book_cursor_;
+      for (uint64_t n = 0; n < budget; ++n) {
+        const HotOrderbookSnapshot& book = books[idx];
+        idx = (idx + 1) % cap;
+        if (book.ts_local == 0) continue;
+        if (book.ts_local <= last_order_flow_update_ts_) continue;
+        if (book.symbol_id == symbol_id_) {
+          auto prev_it = previous_snapshots_.find(book.symbol_id);
+          if (prev_it != previous_snapshots_.end())
+            detectOrderFlowEvents(book, prev_it->second);
+          previous_snapshots_[book.symbol_id] = book;
+          trackVolumeChanges(book, book.ts_local);
         }
-
-        // Store current snapshot as previous for next comparison
-        previous_snapshots_[book.symbol_id] = book;
-
-        // Track volume changes for delta calculation
-        trackVolumeChanges(book, book.ts_local);
-
-        if (book.ts_local > last_order_flow_update_ts_) {
-          last_order_flow_update_ts_ = book.ts_local;
-        }
+        last_order_flow_update_ts_ = book.ts_local;
       }
+      book_cursor_ = idx;
     }
+  }
 
-    // Clean up old order flow activity data periodically
-    uint64_t current_time = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::high_resolution_clock::now().time_since_epoch()).count();
+  // Clean up old order flow activity data periodically
+  uint64_t current_time = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::high_resolution_clock::now().time_since_epoch()).count();
 
-    if (current_time - last_order_flow_update_ts_ > order_flow_reset_interval_) {
-      // Decay the activity counts over time
-      for (auto& [price, activity] : order_flow_activity_) {
-        if (current_time - activity.last_activity_ts > order_flow_reset_interval_) {
-          activity.reset();
-        } else {
-          // Apply decay to the activity counts
-          activity.additions = static_cast<int>(activity.additions * order_flow_decay_factor_);
-          activity.cancellations = static_cast<int>(activity.cancellations * order_flow_decay_factor_);
-          activity.executions = static_cast<int>(activity.executions * order_flow_decay_factor_);
-        }
+  if (current_time - last_order_flow_update_ts_ > order_flow_reset_interval_) {
+    for (auto& [price, activity] : order_flow_activity_) {
+      if (current_time - activity.last_activity_ts > order_flow_reset_interval_) {
+        activity.reset();
+      } else {
+        activity.additions = static_cast<int>(activity.additions * order_flow_decay_factor_);
+        activity.cancellations = static_cast<int>(activity.cancellations * order_flow_decay_factor_);
+        activity.executions = static_cast<int>(activity.executions * order_flow_decay_factor_);
       }
     }
   }
-  
+
   // Update the lock-free cache with the latest orderbook data
   updateOrderbookCache();
 }
@@ -390,6 +402,7 @@ void OrderbookPanel::render() {
           symbol_name_ = sym_name;
           config_.title = symbol_name_ + " Orderbook";
           std::cout << "[OrderbookPanel] Title updated to: " << config_.title << std::endl;
+          if (on_symbol_change_) on_symbol_change_(sym_id, sym_name);
         }
         if (is_selected) ImGui::SetItemDefaultFocus();
         ImGui::PopID();
@@ -623,88 +636,33 @@ void OrderbookPanel::render_orderbook_ladder(const RenderEngine::OrderbookData& 
                              std::max(aggregated_asks.size(), aggregated_bids.size()) :
                              selected_levels_count_;
 
-    // Use channel splitting to draw backgrounds before text content
-    ImDrawList* draw_list = ImGui::GetWindowDrawList();
-    draw_list->ChannelsSplit(2); // Split into 2 channels: 0 for backgrounds, 1 for text (default)
+    // Old two-pass/channel machinery removed: pass A positioned rows and
+    // drew ONLY heat bands — with taller rows (mono font) every TEXT row
+    // fell below the fold, so the book looked textless.
 
-    // Switch to background channel (0) to draw heatmap backgrounds first
-    draw_list->ChannelsSetCurrent(0);
-
-    // First, we need to render the table structure to establish row positions,
-    // then we can draw the backgrounds in the correct positions
-
-    // Render Asks (Sell) - Top down, but only to calculate positions
     int ask_count = std::min((int)aggregated_asks.size(), max_levels_to_show);
-    for (int i = ask_count - 1; i >= 0; --i) {
-      const auto& level = aggregated_asks[i];
-      ImGui::TableNextRow();
-
-      // Calculate heatmap intensity for this level with adjustable sensitivity
-      float raw_intensity = std::clamp((float)(level.size / max_vol), 0.0f, 1.0f);
-      float adjusted_intensity = std::pow(raw_intensity, 1.0f / heatmap_intensity_); // Adjust sensitivity
-      if (adjusted_intensity > 0.05f) {
-        // Calculate position for the entire row background
-        ImVec2 row_pos = ImGui::GetCursorScreenPos();
-        float row_height = ImGui::GetTextLineHeightWithSpacing();
-
-        // Get the width of the table row
-        float table_width = ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX();
-
-        // Calculate the background rectangle for the entire row
-        ImVec2 pos_min = row_pos;
-        ImVec2 pos_max = ImVec2(row_pos.x + table_width, row_pos.y + row_height);
-
-        // Red heatmap for asks
-        ImU32 bg_color = ImGui::GetColorU32(ImVec4(1.0f, 0.5f, 0.0f, adjusted_intensity * 0.3f));
-
-        // Draw the rectangle in the background channel
-        draw_list->AddRectFilled(pos_min, pos_max, bg_color);
-      }
-    }
-
-    // Spread Row - also need to account for this in positioning
-    ImGui::TableNextRow();
-
-    // Render Bids (Buy) - but only to calculate positions
     int bid_count = std::min((int)aggregated_bids.size(), max_levels_to_show);
-    for (int i = 0; i < bid_count; ++i) {
-      const auto& level = aggregated_bids[i];
-      ImGui::TableNextRow();
 
-      // Calculate heatmap intensity for this level with adjustable sensitivity
-      float raw_intensity = std::clamp((float)(level.size / max_vol), 0.0f, 1.0f);
-      float adjusted_intensity = std::pow(raw_intensity, 1.0f / heatmap_intensity_); // Adjust sensitivity
-      if (adjusted_intensity > 0.05f) {
-        // Calculate position for the entire row background
-        ImVec2 row_pos = ImGui::GetCursorScreenPos();
-        float row_height = ImGui::GetTextLineHeightWithSpacing();
-
-        // Get the width of the table row
-        float table_width = ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX();
-
-        // Calculate the background rectangle for the entire row
-        ImVec2 pos_min = row_pos;
-        ImVec2 pos_max = ImVec2(row_pos.x + table_width, row_pos.y + row_height);
-
-        // Blue heatmap for bids
-        ImU32 bg_color = ImGui::GetColorU32(ImVec4(0.0f, 0.6f, 1.0f, adjusted_intensity * 0.3f));
-
-        // Draw the rectangle in the background channel
-        draw_list->AddRectFilled(pos_min, pos_max, bg_color);
-      }
-    }
-
-    // Switch back to the default channel (1) for text content
-    draw_list->ChannelsSetCurrent(1);
-
-    // Now render the actual content in the default channel
-    // Render Asks (Sell) - Top down
-
-    // Render Asks (Sell) - Top down
+    // Single pass: heat background + cells/text per row.
     for (int i = ask_count - 1; i >= 0; --i) {
       const auto& level = aggregated_asks[i];
       ImGui::TableNextRow();
       ImGui::PushID(i);  // Unique ID for this row/side
+
+      // Single-pass heat background (orange = asks) drawn before this
+      // row's cells so the numbers land ON TOP instead of below the fold.
+      {
+        const float raw_i = std::clamp((float)(level.size / max_vol), 0.0f, 1.0f);
+        const float adj_i = std::pow(raw_i, 1.0f / heatmap_intensity_);
+        if (adj_i > 0.05f) {
+          const ImVec2 rp = ImGui::GetCursorScreenPos();
+          const float rh = ImGui::GetTextLineHeightWithSpacing();
+          const float tw = ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX();
+          ImGui::GetWindowDrawList()->AddRectFilled(
+              rp, ImVec2(rp.x + tw, rp.y + rh),
+              ImGui::GetColorU32(ImVec4(1.0f, 0.5f, 0.0f, adj_i * 0.3f)));
+        }
+      }
 
       // Check if this is a large order
       bool is_large_order = average_order_size_ > 0 &&
@@ -994,6 +952,20 @@ void OrderbookPanel::render_orderbook_ladder(const RenderEngine::OrderbookData& 
       const auto& level = aggregated_bids[i];
       ImGui::TableNextRow();
       ImGui::PushID(i + 1000);  // Offset to ensure uniqueness from Asks
+
+      // Single-pass heat background (blue = bids).
+      {
+        const float raw_i = std::clamp((float)(level.size / max_vol), 0.0f, 1.0f);
+        const float adj_i = std::pow(raw_i, 1.0f / heatmap_intensity_);
+        if (adj_i > 0.05f) {
+          const ImVec2 rp = ImGui::GetCursorScreenPos();
+          const float rh = ImGui::GetTextLineHeightWithSpacing();
+          const float tw = ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX();
+          ImGui::GetWindowDrawList()->AddRectFilled(
+              rp, ImVec2(rp.x + tw, rp.y + rh),
+              ImGui::GetColorU32(ImVec4(0.0f, 0.6f, 1.0f, adj_i * 0.3f)));
+        }
+      }
 
       // Check if this is a large order
       bool is_large_order = average_order_size_ > 0 &&
@@ -1285,7 +1257,7 @@ void OrderbookPanel::render_orderbook_ladder(const RenderEngine::OrderbookData& 
     }
 
     // Merge the channels back together
-    draw_list->ChannelsMerge();
+
 
     ImGui::EndTable();
   }

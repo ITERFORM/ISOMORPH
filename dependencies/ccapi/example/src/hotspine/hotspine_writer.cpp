@@ -14,7 +14,7 @@
 namespace HotSpine {
 
 // Simple symbol ID generator (in production, use a proper symbol mapping)
-static uint32_t generateSymbolId(const std::string& exchange, 
+uint32_t generateSymbolId(const std::string& exchange,
                                 const std::string& symbol,
                                 const std::string& market_type) {
     std::stringstream ss;
@@ -62,9 +62,11 @@ bool HotSpineWriter::attachToSharedMemory() {
     }
     
     size_t shm_size;
+    const size_t required_size = HotSpine::calculateSharedMemorySize(
+        HotSpine::DEFAULT_CAPACITY, HotSpine::DEFAULT_ORDERBOOK_CAPACITY);
     if (needs_init) {
         // Calculate required size
-        shm_size = HotSpine::calculateSharedMemorySize(HotSpine::DEFAULT_CAPACITY);
+        shm_size = required_size;
         
         // Set size of shared memory
         if (ftruncate(shm_fd_, shm_size) == -1) {
@@ -75,6 +77,22 @@ bool HotSpineWriter::attachToSharedMemory() {
         }
     } else {
         shm_size = st.st_size;
+        // Grow an existing segment to make room for the book ring. The trade
+        // ring offset (HEADER_SIZE) never moves, so already-mapped consumers
+        // (doorbell/cython/backtrader) keep working on their old length —
+        // they only read header + trades, both below the old size.
+        if (shm_size < required_size) {
+            if (ftruncate(shm_fd_, required_size) == -1) {
+                std::cerr << "HotSpineWriter: ftruncate(grow) failed: "
+                          << strerror(errno) << std::endl;
+                close(shm_fd_);
+                shm_fd_ = -1;
+                return false;
+            }
+            shm_size = required_size;
+            std::cout << "HotSpineWriter: grew segment to " << shm_size
+                      << " bytes (orderbook ring enabled)" << std::endl;
+        }
     }
     
     // Map shared memory
@@ -105,7 +123,7 @@ bool HotSpineWriter::attachToSharedMemory() {
         header_->orderbook_write_index = 0;
         header_->orderbook_read_index = 0;
         header_->orderbook_lost_count = 0;
-        header_->orderbook_capacity = 0;
+        header_->orderbook_capacity = HotSpine::DEFAULT_ORDERBOOK_CAPACITY;
         std::memset(header_->padding, 0, sizeof(header_->padding));
         
         std::cout << "HotSpineWriter: Created and initialized shared memory: " << shm_name_
@@ -131,10 +149,24 @@ bool HotSpineWriter::attachToSharedMemory() {
         // run overflowed the ring, with no way to recover.
         __atomic_store_n(&header_->lost_count, 0, __ATOMIC_RELEASE);
 
+        // Segment from before the book ring (or ring just grown above):
+        // activate it. Indices are already 0 from the original init; readers
+        // see capacity flip 0 → DEFAULT and start consuming.
+        if (header_->orderbook_capacity == 0) {
+            header_->orderbook_capacity = HotSpine::DEFAULT_ORDERBOOK_CAPACITY;
+        }
+
         std::cout << "HotSpineWriter: Successfully attached to shared memory: " << shm_name_
                   << " (capacity: " << header_->capacity << " trades)" << std::endl;
     }
-    
+
+    // AFTER header init/validation: capacity is final, so the book ring
+    // offset (HEADER + trades) is stable. Computing this earlier would read a
+    // zeroed capacity on a fresh segment and point into the trade ring.
+    books_buffer_ = reinterpret_cast<HotOrderbookSnapshot*>(
+        static_cast<char*>(shm_ptr_) + HotSpine::HEADER_SIZE +
+        header_->capacity * sizeof(HotTrade));
+
     return true;
 }
 
@@ -148,6 +180,7 @@ bool HotSpineWriter::detachFromSharedMemory() {
         shm_ptr_ = nullptr;
         header_ = nullptr;
         trades_buffer_ = nullptr;
+        books_buffer_ = nullptr;
         shm_size_ = 0;
     }
     
@@ -168,6 +201,47 @@ uint32_t HotSpineWriter::getSymbolId(const std::string& exchange,
                                      const std::string& symbol,
                                      const std::string& market_type) const {
     return generateSymbolId(exchange, symbol, market_type);
+}
+
+bool HotSpineWriter::writeOrderBook(const std::string& exchange, const std::string& symbol,
+                                    const std::string& market_type, uint64_t ts_exchange,
+                                    const HotOrderbookLevel* bids, size_t nbids,
+                                    const HotOrderbookLevel* asks, size_t nasks) {
+    if (header_ == nullptr || books_buffer_ == nullptr ||
+        header_->orderbook_capacity == 0 || (nbids == 0 && nasks == 0)) {
+        return false;
+    }
+
+    const uint64_t cap = header_->orderbook_capacity;
+    // ABSOLUTE monotonic index (bridge: while (last < write), slot = idx % cap).
+    const uint64_t write_idx = __atomic_load_n(&header_->orderbook_write_index, __ATOMIC_RELAXED);
+    HotOrderbookSnapshot& slot = books_buffer_[write_idx % cap];
+
+    slot.ts_exchange = ts_exchange;
+    slot.ts_local = getCurrentTimestampMicros();
+    slot.symbol_id = getSymbolId(exchange, symbol, market_type);
+    slot.bids_count = static_cast<uint8_t>(
+        nbids < HotSpine::HOTSPINE_MAX_BOOK_LEVELS ? nbids : HotSpine::HOTSPINE_MAX_BOOK_LEVELS);
+    slot.asks_count = static_cast<uint8_t>(
+        nasks < HotSpine::HOTSPINE_MAX_BOOK_LEVELS ? nasks : HotSpine::HOTSPINE_MAX_BOOK_LEVELS);
+
+    for (uint8_t i = 0; i < slot.bids_count; ++i) slot.bids[i] = bids[i];
+    for (uint8_t i = 0; i < slot.asks_count; ++i) slot.asks[i] = asks[i];
+    for (uint8_t i = slot.bids_count; i < HotSpine::HOTSPINE_MAX_BOOK_LEVELS; ++i)
+        slot.bids[i] = HotOrderbookLevel{0.0, 0.0};
+    for (uint8_t i = slot.asks_count; i < HotSpine::HOTSPINE_MAX_BOOK_LEVELS; ++i)
+        slot.asks[i] = HotOrderbookLevel{0.0, 0.0};
+
+    // Informational lost counter: reader lapped by more than the full ring
+    // (the bridge resyncs itself on lap — see its catch-up block).
+    const uint64_t read_idx = __atomic_load_n(&header_->orderbook_read_index, __ATOMIC_ACQUIRE);
+    if (write_idx + 1 > read_idx && write_idx + 1 - read_idx > cap) {
+        __atomic_fetch_add(&header_->orderbook_lost_count, 1, __ATOMIC_RELAXED);
+    }
+
+    // Publish AFTER the slot is fully written (release pairs the reader's acquire).
+    __atomic_store_n(&header_->orderbook_write_index, write_idx + 1, __ATOMIC_RELEASE);
+    return true;
 }
 
 bool HotSpineWriter::isHealthy() const {

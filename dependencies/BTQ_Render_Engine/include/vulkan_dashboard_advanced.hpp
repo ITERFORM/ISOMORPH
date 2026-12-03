@@ -275,6 +275,12 @@ class VulkanDashboard {
   std::shared_ptr<RenderEngine::MarketDataProcessor> market_data_processor_;
   VulkanDashboardConfig config_;
   std::string active_symbol_ = "BTC-USDT";
+  // Frame-Cache für pollDataToRenderer: Registry-Lookup (inkl. Fallback-Scan
+  // über alle Symbole) nur bei Symbolwechsel, LOB-Push nur bei neuen Daten —
+  // war der gemessene lob_poll-Anteil von ~1,5 ms/Frame.
+  uint32_t cached_ob_symbol_id_ = 0;
+  std::string cached_ob_symbol_name_;
+  int64_t last_pushed_ob_ts_ = -1;
   std::unique_ptr<VulkanCore> vulkan_core_;
   std::unique_ptr<QuantWorkspaceComponent> workspace_;
   std::unique_ptr<RenderEngine::MarketMicrostructureRenderer> micro_renderer_;

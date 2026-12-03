@@ -4,6 +4,7 @@
 
 #include <format>
 #include <memory>
+#include <functional>
 
 #include "../hotspine_data_bridge.hpp"
 #include "../market_data_processor.hpp"
@@ -43,12 +44,18 @@ class OrderbookPanel : public PanelBase {
 
   void set_symbol(uint32_t symbol_id, const std::string& symbol_name);
 
+  // Fired on combo selection; PanelManager fans it out globally.
+  void set_symbol_change_callback(std::function<void(uint32_t, const std::string&)> cb) {
+    on_symbol_change_ = std::move(cb);
+  }
+
  private:
   std::shared_ptr<HotSpineDataBridge> bridge_;
   std::shared_ptr<RenderEngine::MarketDataProcessor> processor_;
 
   uint32_t symbol_id_ = 0;
   std::string symbol_name_ = "BTC-USDT";
+  std::function<void(uint32_t, const std::string&)> on_symbol_change_;
 
   // Per-instance debug frame counter (was static local — sharing between
   // multiple OrderbookPanels was wrong).
@@ -132,7 +139,11 @@ class OrderbookPanel : public PanelBase {
   // that. HotSpineDataBridge doesn't seem to expose a monotonic trade index
   // publicly in getTradeBuffer() return type (std::span). But
   // SharedMemoryHeader has write_index.
-  uint64_t last_processed_trade_ts_ = 0;
+    uint64_t last_processed_trade_ts_ = 0;
+    // Window-Cursor über die Ringe (Slot-Position, modulo Kapazität):
+    // scannt nur NEUE Slots statt den kompletten Ring pro Frame.
+    uint64_t scan_cursor_ = 0;
+    uint64_t book_cursor_ = 0;
   uint64_t last_order_flow_update_ts_ = 0;
 
   // Large order detection

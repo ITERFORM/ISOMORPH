@@ -1,20 +1,19 @@
 import backtrader as bt
 from backtrader.indicators.SuperTrend import SuperTrend
 from backtrader.indicators.ASI import AccumulativeSwingIndex
-from .base import BaseStrategy, BuySellArrows
+from backtrader.strategies.base import BaseStrategy
 
 class aLcas_STrend_AccumulativeSwingIndex(BaseStrategy):
     params = (
         ('stlen', 7),
         ('stmult', 7.0),
         ("dca_deviation", 1.5),
-        ("take_profit", 2),
-        ('percent_sizer', 0.1),
+        ("take_profit", 5.0),
+        ('percent_sizer', 0.22),
         ('backtest', None)
     )
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        BuySellArrows(self.data0, barplot=True)
         self.DCA = True
         
         self.asi_short = AccumulativeSwingIndex(period=7)
@@ -74,3 +73,27 @@ class aLcas_STrend_AccumulativeSwingIndex(BaseStrategy):
 # Loader-Vertrag: import_strategy() macht getattr(module, <Dateiname>).
 # Die Konzept-Klasse darunter behaelt ihren Namen, das Modul ist der Einstieg.
 aLcas_Strend_ASI = aLcas_STrend_AccumulativeSwingIndex
+
+
+from backtrader.utils.backtest import backtest
+
+# BTQ DCA Strategy based on your enhanced indicators
+
+
+if __name__ == '__main__':
+    try:
+        backtest(
+            aLcas_STrend_AccumulativeSwingIndex,
+            coin='BTC',
+            collateral='USDT',
+            start_date="2025-12-01",
+            end_date="2026-01-15",
+            interval="1m",
+            init_cash=1000,
+            plot=True,
+            quantstats=False
+        )
+    except Exception as e:
+        print(f"An error occurred: {e}")
+        import traceback
+        traceback.print_exc()

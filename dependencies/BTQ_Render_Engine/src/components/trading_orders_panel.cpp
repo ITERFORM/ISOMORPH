@@ -31,6 +31,11 @@ void TradingOrdersPanel::render() {
   }
   ImGui::Separator();
 
+  // Full-width notice BEFORE the table (inside col0 the text clipped to
+  // "No open orc").
+  if (order_manager_ && order_manager_->get_active_orders("").empty()) {
+    ImGui::TextDisabled("No open orders — resting and working orders appear here.");
+  }
   if (ImGui::BeginTable("OrdersTable", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
     ImGui::TableSetupColumn("ID");
     ImGui::TableSetupColumn("Type");

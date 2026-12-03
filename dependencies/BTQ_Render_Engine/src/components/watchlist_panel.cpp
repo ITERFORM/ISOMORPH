@@ -11,6 +11,8 @@
 #include "imgui.h"
 #include "../../include/symbol_registry.hpp"
 
+#include <chrono>
+
 namespace BTQuant {
 
 // Helper method implementations for group management
@@ -78,6 +80,30 @@ std::string formatPrice(double price) {
 }
 
 namespace {
+// Rate gate for per-update logs: the old counter-modulo (%40) still emitted
+// 1212 lines / 42s at feed bursts — 71% of the entire run log, each a
+// flushing std::endl inside the frame loop. One line per site per 10s,
+// with the suppressed count kept observable.
+bool wl_log_gate(int site) {
+  struct State {
+    std::chrono::steady_clock::time_point last{};
+    uint64_t suppressed = 0;
+  };
+  static State state[4];
+  const auto now = std::chrono::steady_clock::now();
+  if (state[site].last.time_since_epoch().count() != 0 &&
+      now - state[site].last < std::chrono::seconds(10)) {
+    ++state[site].suppressed;
+    return false;
+  }
+  if (state[site].suppressed > 0) {
+    std::cout << "[WatchlistPanel] (+" << state[site].suppressed
+              << " similar since last)" << std::endl;
+    state[site].suppressed = 0;
+  }
+  state[site].last = now;
+  return true;
+}
 
 // Enhanced interpolation function for smoother transitions
 double interpolateValue(double start, double end, float progress) {
@@ -242,7 +268,70 @@ WatchlistPanel::WatchlistPanel(const PanelConfig& config,
 }
 
 void WatchlistPanel::update(float dt) {
-  // Update animation timers for all watchlist entries in the current group to ensure smooth
+  // One-shot: befüllt eine LEERE Watchlist aus dem Live-Feed — jede frische
+  // Session startet sonst dauerhaft mit "Active symbols: 0".
+  if (!auto_filled_ && processor_) {
+    static const char* kMajorBases[] = {
+        "BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "TRX",
+        "LINK", "AVAX", "SUI", "HYPE", "AAVE", "NEAR", "UNI", "PEPE",
+        "ZEC", "OP"};
+    constexpr int kNMajors = sizeof(kMajorBases) / sizeof(kMajorBases[0]);
+    if (watchlist_groups_["Crypto"].empty()) {
+      // score = symbol form: "BTCUSDT"=3, "BTC_USDT"=2, else=1
+      struct Cand { uint32_t id = 0; std::string sym, exch; int score = 0; };
+      std::vector<Cand> best(kNMajors);
+      for (uint32_t sym_id : processor_->getActiveSymbols()) {
+        auto info = SymbolRegistry::instance().get_symbol_info(sym_id);
+        if (!info) continue;
+        std::string norm;
+        for (char c : info->symbol)
+          if (c != '-' && c != '_' && c != '/') norm += static_cast<char>(std::toupper(c));
+        if (norm.size() <= 4 || norm.substr(norm.size() - 4) != "USDT") continue;
+        std::string base = norm.substr(0, norm.size() - 4);
+        for (int b = 0; b < kNMajors; ++b) {
+          if (base != kMajorBases[b]) continue;
+          int score = (info->symbol == std::string(kMajorBases[b]) + "USDT") ? 3
+                    : (info->symbol == std::string(kMajorBases[b]) + "_USDT") ? 2 : 1;
+          auto& c = best[b];
+          if (c.id == 0 || score > c.score || (score == c.score && sym_id < c.id)) {
+            c = Cand{sym_id, info->symbol, info->exchange, score};
+          }
+          break;
+        }
+      }
+      // Deterministic display order = kMajorBases order, into "Crypto".
+      current_group_name_ = "Crypto";
+      int added = 0;
+      for (int b = 0; b < kNMajors; ++b) {
+        if (best[b].id == 0) continue;
+        add_symbol(best[b].id, best[b].sym, best[b].exch);
+        ++added;
+      }
+      if (added > 0) {
+        auto_filled_ = true;
+        std::cout << "[WatchlistPanel] Auto-filled " << added
+                  << " crypto majors into 'Crypto' (deterministic)" << std::endl;
+      }
+    }
+    else auto_filled_ = true;  // config-restored Crypto list already exists
+  }
+
+  // Land on a populated group: restored "Stocks (1)" + a nearly empty
+  // list reads as dead panel; the majors live in Crypto.
+  if (get_current_watchlist().size() < 5 &&
+      watchlist_groups_.find("Crypto") != watchlist_groups_.end() &&
+      watchlist_groups_["Crypto"].size() >= 5) {
+    switch_to_group("Crypto");
+  }
+
+  // Dedupe AFTER the feed has settled (config-load + autofill + landing
+  // all done — running it on first switch_to_group was too early and left
+  // the duplicate BTCUSDT rows in place).
+  if (!dedupe_done_ && auto_filled_ && ++dedupe_wait_ >= 30) {
+    dedupe_done_ = true;
+    dedupe_current_group_by_base();
+  }
+
   // transitions
   for (auto& [symbol_id, entry] : get_current_watchlist()) {
     if (entry.animation_timer > 0.0f) {
@@ -300,6 +389,53 @@ void WatchlistPanel::render() {
 
   // Render group tabs
   render_group_tabs();
+
+  // DATA FIRST: the table is the panel's primary content and must sit at
+  // the TOP. Previously it was rendered LAST (after Add-Input/Filter/
+  // Alerts), so in a 250 px row the table lived entirely below the fold —
+  // no headers, no rows, a "dead" panel.
+  {
+    // Count visible columns for table setup
+    int visible_columns = 0;
+    for (const auto& col : column_info_) {
+      if (col.visible) {
+        visible_columns++;
+      }
+    }
+
+    if (visible_columns > 0) {
+      // Height first, then width (cascading fix): row pitch × 5 rows
+      // overflowed the table region by a few px → ScrollY showed a
+      // VERTICAL scrollbar → that bar eats ~15px of table width →
+      // horizontal overflow → H-scrollbar stole row height back →
+      // the last row (BNBUSDT) was clipped and Action stayed cut.
+      // y=1 (x is locked at 4 by ImGui for the whole table anyway)
+      // returns the row-height margin; the width sum below fits EVEN IF
+      // a vertical bar were present (383+58pad+borders≈441 ≤ 449).
+      ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(4.0f, 1.0f));
+      if (ImGui::BeginTable("WatchlistTable", visible_columns,
+                            ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable |
+                                ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                            ImGuiTableFlags_SortMulti | ImGuiTableFlags_ScrollX |
+                            ImGuiTableFlags_ScrollY)) {
+        render_table_header();
+
+        auto filtered_symbols = get_filtered_symbols();
+        for (uint32_t symbol_id : filtered_symbols) {
+          auto it = get_current_watchlist().find(symbol_id);
+          if (it != get_current_watchlist().end()) {
+            render_table_row(it->second);
+          }
+        }
+
+        ImGui::EndTable();
+      }
+      ImGui::PopStyleVar();
+    } else {
+      ImGui::Text(
+          "No columns are currently visible. Right-click on the header area to show columns.");
+    }
+  }
 
   // Enhanced section for adding new symbols with better visual grouping
   ImGui::Spacing();
@@ -489,39 +625,7 @@ void WatchlistPanel::render() {
 
   ImGui::Separator();
 
-  // Count visible columns for table setup
-  int visible_columns = 0;
-  for (const auto& col : column_info_) {
-    if (col.visible) {
-      visible_columns++;
-    }
-  }
-
-  // Table
-  if (visible_columns > 0) {
-    if (ImGui::BeginTable("WatchlistTable", visible_columns,
-                          ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable |
-                              ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
-                              ImGuiTableFlags_SortMulti)) {
-      render_table_header();
-
-      auto filtered_symbols = get_filtered_symbols();
-      for (uint32_t symbol_id : filtered_symbols) {
-        auto it = get_current_watchlist().find(symbol_id);
-        if (it != get_current_watchlist().end()) {
-          render_table_row(it->second);
-        }
-      }
-
-      ImGui::EndTable();
-    }
-  } else {
-    // Show a message when no columns are visible
-    ImGui::Text(
-        "No columns are currently visible. Right-click on the header area to show columns.");
-  }
-
-  // Render the column context menu if needed
+  // Render the column context menu for header right-clicks
   render_column_context_menu();
 
   // Context menu for adding/removing symbols
@@ -653,11 +757,33 @@ void WatchlistPanel::on_market_data_update(uint32_t symbol_id,
     return;
   }
 
-  // Check if this symbol is in our current watchlist group
-  auto it = get_current_watchlist().find(symbol_id);
-  if (it != get_current_watchlist().end()) {
+  {
+    static int hc = 0;
+    if (hc++ < 8) {
+      auto probe_it = get_current_watchlist().find(symbol_id);
+      std::cout << "[WCB] notify_id=" << symbol_id
+                << " found=" << (probe_it != get_current_watchlist().end())
+                << " group=" << current_group_name_
+                << " n=" << get_current_watchlist().size() << "\n";
+    }
+  }
+
+  // Search EVERY group (not only the visible one): the current group can
+  // change mid-stream (tab clicks / auto-fill landing) which left rows
+  // without price updates while their notifies arrived (found=0 logs).
+  for (auto& [gname, gmap] : watchlist_groups_) {
+    auto it = gmap.find(symbol_id);
+    if (it == gmap.end()) continue;
     // Get the latest analytics data for this symbol
     auto analytics = processor_->getSymbolAnalytics(symbol_id);
+    {
+      static int ha = 0;
+      if (ha++ < 8) {
+        std::cout << "[WCB2] an.sym=" << analytics.symbol_id
+                  << " price=" << analytics.last_trade_price
+                  << " gate=" << (analytics.symbol_id != 0) << "\n";
+      }
+    }
     if (analytics.symbol_id != 0) {
       // Store previous values for animation
       double prev_price = it->second.price;
@@ -756,12 +882,15 @@ void WatchlistPanel::on_market_data_update(uint32_t symbol_id,
         it->second.animation_timer = WatchlistEntry::ANIMATION_DURATION;
 
         // Log the animation trigger for debugging
+        if (wl_log_gate(0))
         std::cout << "[WatchlistPanel] Animation triggered for " << it->second.symbol
                   << " (ID: " << symbol_id << "). Price: " << prev_price << " -> "
                   << it->second.price << ", Change: " << price_change_pct << "%" << std::endl;
       }
 
-      // Log every market data update for monitoring
+      // Log every market data update for monitoring (throttled: ~56k
+      // line-buffered writes per run cost real ms in the frame budget)
+      if (wl_log_gate(1))
       std::cout << "[WatchlistPanel] Market data update received for " << it->second.symbol
                 << " (ID: " << symbol_id << "). New price: " << it->second.price
                 << ", Timestamp: " << it->second.last_update_ts << std::endl;
@@ -873,13 +1002,15 @@ void WatchlistPanel::on_market_data_update(uint32_t symbol_id,
           it->second.animation_timer = WatchlistEntry::ANIMATION_DURATION;
 
           // Log the animation trigger for debugging
+          if (wl_log_gate(2))
           std::cout << "[WatchlistPanel] Animation triggered for " << it->second.symbol
                     << " (ID: " << symbol_id << ") in group '" << group_name
                     << "'. Price: " << prev_price << " -> " << it->second.price
                     << ", Change: " << price_change_pct << "%" << std::endl;
         }
 
-        // Log every market data update for monitoring
+        // Log every market data update for monitoring (throttled)
+        if (wl_log_gate(3))
         std::cout << "[WatchlistPanel] Market data update received for " << it->second.symbol
                   << " (ID: " << symbol_id << ") in group '" << group_name
                   << "'. New price: " << it->second.price
@@ -941,11 +1072,11 @@ void WatchlistPanel::render_group_tabs() {
                         ImVec4(0.18f, 0.18f, 0.18f, 0.86f));  // Inactive tab background
   ImGui::PushStyleColor(ImGuiCol_TabHovered,
                         ImVec4(0.3f, 0.3f, 0.3f, 0.8f));  // Hovered tab background
-  ImGui::PushStyleColor(ImGuiCol_TabActive,
+  ImGui::PushStyleColor(ImGuiCol_TabSelected,
                         ImVec4(0.25f, 0.25f, 0.25f, 1.0f));  // Active tab background
-  ImGui::PushStyleColor(ImGuiCol_TabUnfocused,
+  ImGui::PushStyleColor(ImGuiCol_TabDimmed,
                         ImVec4(0.15f, 0.15f, 0.15f, 0.97f));  // Inactive tab when window unfocused
-  ImGui::PushStyleColor(ImGuiCol_TabUnfocusedActive,
+  ImGui::PushStyleColor(ImGuiCol_TabDimmedSelected,
                         ImVec4(0.2f, 0.2f, 0.2f, 1.0f));  // Active tab when window unfocused
 
   if (ImGui::BeginTabBar("WatchlistGroups", ImGuiTabBarFlags_Reorderable)) {
@@ -963,24 +1094,23 @@ void WatchlistPanel::render_group_tabs() {
 
         // Format the tab label with symbol count and visual indicator for default groups
         std::string tab_label = group_name;
-        if (group_name == "Stocks") {
-          // Stock market icon
-          tab_label = "\uf016 " + group_name;  // Briefcase icon for stocks
-        } else if (group_name == "Crypto") {
-          // Cryptocurrency icon
-          tab_label = "\uf379 " + group_name;  // Bitcoin icon for crypto
-        } else if (group_name == "Futures") {
-          // Futures contract icon
-          tab_label = "\uf5af " + group_name;  // Chart line icon for futures
-        }
+        // Font-Awesome glyphs removed: no FA font is loaded in this build,
+        // so the icon escapes rendered as "?" tofu in the tab bar.
         tab_label += " (" + std::to_string(symbol_count) + ")";
 
         // Set tab item flags for better appearance
-        ImGuiTabItemFlags tab_flags = ImGuiTabItemFlags_None;
+        // The tab bar's remembered open tab otherwise fights any external
+        // group switch (we landed on Crypto, it rud straight back to Stocks).
+        ImGuiTabItemFlags tab_flags =
+            (group_name == current_group_name_) ? ImGuiTabItemFlags_SetSelected
+                                                : ImGuiTabItemFlags_None;
 
         // Create the tab item with enhanced styling
         if (ImGui::BeginTabItem(tab_label.c_str(), nullptr, tab_flags)) {
-          if (!is_selected) {
+          // Switch ONLY on a user click: a remembered-open tab is not a
+          // click — gating ended a Crypto↔Stocks ping-pong (landing guard
+          // in update() vs tab bar state, one switch per frame each).
+          if (!is_selected && ImGui::IsItemClicked(0)) {
             // Switch to this group
             switch_to_group(group_name);
           }
@@ -1025,11 +1155,13 @@ void WatchlistPanel::render_group_tabs() {
         std::string tab_label = group_name + " (" + std::to_string(symbol_count) + ")";
 
         // Set tab item flags for better appearance
-        ImGuiTabItemFlags tab_flags = ImGuiTabItemFlags_None;
+        ImGuiTabItemFlags tab_flags =
+            (group_name == current_group_name_) ? ImGuiTabItemFlags_SetSelected
+                                                : ImGuiTabItemFlags_None;
 
         // Create the tab item with enhanced styling
         if (ImGui::BeginTabItem(tab_label.c_str(), nullptr, tab_flags)) {
-          if (!is_selected) {
+          if (!is_selected && ImGui::IsItemClicked(0)) {
             // Switch to this group
             switch_to_group(group_name);
           }
@@ -1138,7 +1270,7 @@ void WatchlistPanel::render_table_header() {
     // Set appropriate flags based on original column index
     switch (orig_idx) {
       case 0:  // Symbol
-        flags = ImGuiTableColumnFlags_WidthStretch;
+        flags = ImGuiTableColumnFlags_WidthFixed;
         break;
       case 2:  // Last Price
       case 3:  // Change%
@@ -1214,6 +1346,16 @@ void WatchlistPanel::render_table_header() {
 }
 
 void WatchlistPanel::render_table_row(const WatchlistEntry& entry) {
+  {
+    static int wp = 0;
+    if (wp++ < 6) {
+      std::cout << "[WROW] sym='" << entry.symbol << "' price=" << entry.price
+                << " chg=" << entry.change_pct
+                << " upd_ts=" << entry.last_update_ts
+                << " id=" << entry.symbol_id
+                << "\n";
+    }
+  }
   ImGui::TableNextRow();
 
   // Make entire row selectable for click-to-chart
@@ -1429,35 +1571,18 @@ void WatchlistPanel::render_table_row(const WatchlistEntry& entry) {
     }
 
     // Apply smooth animation effect to price if recently updated
+    // CRISP text: the flash scales TEXT by intensity (full -> 0.3x -> snap
+    // at expiry). At trade-rate updates the animation restarts every tick,
+    // so actively-ticking rows (BTC) rendered permanently ~70% dimmed while
+    // quiet rows (BNB) stayed bright. Text = base change color always;
+    // the flash lives on in the background highlight below.
+    const ImVec4 price_color = calculateChangeColor(price_change_pct, true);
     if (entry.animation_timer > 0.0f) {
       // Calculate animation progress (0.0 to 1.0)
       float progress = 1.0f - (entry.animation_timer / WatchlistEntry::ANIMATION_DURATION);
 
       // Use enhanced interpolation for smoother transition
       double animated_price = interpolateValue(entry.previous_price, entry.price, progress);
-
-      // Enhanced flash animation - more prominent flash effect with smoother transition
-      ImVec4 flash_color = calculateChangeColor(price_change_pct, true);
-
-      // Calculate flash intensity using the enhanced function for prices
-      float flash_intensity = calculatePriceFlashIntensity(progress);
-
-      // Enhance the color intensity during animation with more pronounced flash
-      if (price_change_pct >= 0.0) {
-        // Positive change - enhance green component during animation
-        flash_color.x =
-            flash_color.x *
-            (0.3f + 0.7f * flash_intensity);  // Red - reduced to allow green to dominate
-        flash_color.y =
-            std::min(1.0f, flash_color.y * (0.3f + 0.7f * flash_intensity));  // Green - enhanced
-        flash_color.z = flash_color.z * (0.3f + 0.7f * flash_intensity);      // Blue - reduced
-      } else {
-        // Negative change - enhance red component during animation
-        flash_color.x =
-            std::min(1.0f, flash_color.x * (0.3f + 0.7f * flash_intensity));  // Red - enhanced
-        flash_color.y = flash_color.y * (0.3f + 0.7f * flash_intensity);      // Green - reduced
-        flash_color.z = flash_color.z * (0.3f + 0.7f * flash_intensity);      // Blue - reduced
-      }
 
       // Add brief flash animation effect by temporarily highlighting the background
       if (progress > 0.3f) {  // Adjust flash timing for better visibility
@@ -1487,11 +1612,8 @@ void WatchlistPanel::render_table_row(const WatchlistEntry& entry) {
                                       highlight_color.z * 0.7f, bg_alpha * 0.9f)));
       }
 
-      ImGui::TextColored(flash_color, "%s", formatPrice(animated_price).c_str());
+      ImGui::TextColored(price_color, "%s", formatPrice(animated_price).c_str());
     } else {
-      // Use the calculated change color based on price change percentage
-      ImVec4 price_color = calculateChangeColor(price_change_pct, true);
-
       ImGui::TextColored(price_color, "%s", formatPrice(entry.price).c_str());
     }
 
@@ -1673,27 +1795,8 @@ void WatchlistPanel::render_table_row(const WatchlistEntry& entry) {
     if (entry.animation_timer > 0.0f) {
       // Calculate animation progress (0.0 to 1.0)
       float progress = 1.0f - (entry.animation_timer / WatchlistEntry::ANIMATION_DURATION);
-
-      // Calculate flash intensity using the enhanced function
-      float flash_intensity = calculateFlashIntensity(progress);
-
-      // Enhance the color intensity during animation
-      if (volume_change_pct >= 0.0) {
-        // Positive change - enhance green component during animation
-        volume_color.x =
-            volume_color.x *
-            (0.3f + 0.7f * flash_intensity);  // Red - reduced to allow green to dominate
-        volume_color.y =
-            std::min(1.0f, volume_color.y * (0.3f + 0.7f * flash_intensity));  // Green - enhanced
-        volume_color.z = volume_color.z * (0.3f + 0.7f * flash_intensity);     // Blue - reduced
-      } else {
-        // Negative change - enhance red component during animation
-        volume_color.x =
-            std::min(1.0f, volume_color.x * (0.3f + 0.7f * flash_intensity));  // Red - enhanced
-        volume_color.y = volume_color.y * (0.3f + 0.7f * flash_intensity);     // Green - reduced
-        volume_color.z = volume_color.z * (0.3f + 0.7f * flash_intensity);     // Blue - reduced
-      }
-
+      // Text keeps the base change color (crisp) — flash only in the bg
+      // highlight below; see the price-cell comment above.
       // Add brief flash animation effect by temporarily highlighting the background
       if (progress > 0.4f) {  // Adjust flash timing for better visibility
         // Calculate alpha for background highlight based on animation progress
@@ -2704,17 +2807,23 @@ void WatchlistPanel::initialize_column_settings() {
   // 9: VWAP
   // 10: Action
 
-  column_info_.emplace_back("Symbol", true, 0.0f, 0);  // Stretch to fill
-  column_info_.emplace_back("Exchange", true, 80.0f, 1);
-  column_info_.emplace_back("Last Price", true, 100.0f, 2);
-  column_info_.emplace_back("Change%", true, 90.0f, 3);
-  column_info_.emplace_back("Change$", true, 90.0f, 4);
-  column_info_.emplace_back("Volume", true, 100.0f, 5);
-  column_info_.emplace_back("High", true, 90.0f, 6);
-  column_info_.emplace_back("Low", true, 90.0f, 7);
-  column_info_.emplace_back("Open", true, 90.0f, 8);
-  column_info_.emplace_back("VWAP", true, 90.0f, 9);
-  column_info_.emplace_back("Action", true, 70.0f, 10);
+  // Fit the six visible columns into the 480px panel: sum 383 (+6×8 cell
+  // padding + inner borders ≈ 441) clears the worst case (~449 = panel
+  // minus padding minus a vertical scrollbar). Was 528 → Action cut to
+  // a sliver with a "..." header remnant.
+  column_info_.emplace_back("Symbol", true, 78.0f, 0);  // sort arrow lives here
+  column_info_.emplace_back("Exchange", true, 55.0f, 1);
+  column_info_.emplace_back("Last Price", true, 78.0f, 2);
+  column_info_.emplace_back("Change%", true, 64.0f, 3);
+  column_info_.emplace_back("Change$", false, 90.0f, 4);
+  column_info_.emplace_back("Volume", true, 56.0f, 5);
+  column_info_.emplace_back("High", false, 90.0f, 6);
+  column_info_.emplace_back("Low", false, 90.0f, 7);
+  column_info_.emplace_back("Open", false, 90.0f, 8);
+  column_info_.emplace_back("VWAP", false, 90.0f, 9);
+  // NOTE: the Action cell brackets PushID/PopID on this column's visible
+  // flag — hiding it unbalances the ID stack ("Missing PopID()" wall).
+  column_info_.emplace_back("Action", true, 52.0f, 10);
 
   // Validate column settings after initialization
   validate_column_settings();
@@ -3277,10 +3386,122 @@ void WatchlistPanel::delete_group(const std::string& group_name) {
   std::cout << "[WatchlistPanel] Deleted watchlist group: " << group_name << std::endl;
 }
 
+void WatchlistPanel::dedupe_current_group_by_base() {
+  // One entry per base asset per group (config-restore + auto-fill can
+  // bring BTCUSDT on several exchanges). Keep the BEST exchange with the
+  // same priority the global symbol resolver uses (Binance first), so the
+  // watchlist row follows the SAME market as every other panel — first-
+  // wins used to keep a thin/random exchange whose stream flapped.
+  auto prio = [](const std::string& ex) -> int {
+    // Case-insensitive: the SHM table stores lowercase ("binance", "bybit")
+    // — the exact-case compare scored every exchange as prio 1 and ties
+    // fell to the lowest id (bitget) instead of Binance.
+    std::string e;
+    e.reserve(ex.size());
+    for (char c : ex) e += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (e == "binance") return 4;
+    if (e == "okx" || e == "bybit" || e == "bitget" ||
+        e == "gateio" || e == "gate" || e == "gate.io") return 3;
+    if (e == "htx" || e == "huobi" || e == "mexc" ||
+        e == "kucoin" || e == "whitebit") return 2;
+    return 1;
+  };
+  auto& order = get_current_display_order();
+  auto& gmap = get_current_watchlist();
+  std::unordered_map<std::string, std::vector<uint32_t>> by_base;
+  std::vector<std::string> base_order;
+  for (uint32_t id : order) {
+    auto e = gmap.find(id);
+    if (e == gmap.end()) continue;
+    std::string norm;
+    for (char c : e->second.symbol) {
+      if (c != '-' && c != '_' && c != '/') {
+        norm += static_cast<char>(std::toupper(c));
+      }
+    }
+    if (norm.size() > 4 &&
+        (norm.compare(norm.size() - 4, 4, "USDT") == 0 ||
+         norm.compare(norm.size() - 4, 4, "USDC") == 0)) {
+        norm.resize(norm.size() - 4);
+    }
+    if (by_base[norm].empty()) {
+      base_order.push_back(norm);
+    }
+    by_base[norm].push_back(id);
+  }
+  // Config-restore can hold only weaker exchanges (bybit/bitget BTCUSDT)
+  // while the global [SYM] pick is Binance — rows would diverge from every
+  // other panel. Ensure the PRIMARY active market per base exists here.
+  if (processor_) {
+    auto active_vec = processor_->getActiveSymbols();
+    std::unordered_set<uint32_t> act(active_vec.begin(), active_vec.end());
+    for (auto& [base, ids] : by_base) {
+      uint32_t best_active = 0;
+      int best_p = -1;
+      for (const auto& info : SymbolRegistry::instance().get_all_symbols()) {
+        std::string n;
+        for (char c : info.symbol) {
+          if (c != '-' && c != '_' && c != '/') {
+            n += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+          }
+        }
+        if (n.size() > 4 && n.compare(n.size() - 4, 4, "USDT") == 0) {
+          n.resize(n.size() - 4);
+        }
+        if (n != base || !act.count(info.id)) continue;
+        int p = prio(info.exchange);
+        if (p > best_p) {
+          best_p = p;
+          best_active = info.id;
+        }
+      }
+      if (best_active != 0 &&
+          std::find(ids.begin(), ids.end(), best_active) == ids.end()) {
+        auto info = SymbolRegistry::instance().get_symbol_info(best_active);
+        if (info) {
+          add_symbol(best_active, info->symbol, info->exchange);
+          ids.push_back(best_active);
+        }
+      }
+    }
+  }
+  std::vector<uint32_t> kept;
+  kept.reserve(base_order.size());
+  for (const auto& base : base_order) {
+    const auto& ids = by_base[base];
+    uint32_t best = ids.front();
+    int best_p = -1;
+    for (uint32_t id : ids) {
+      int p = 1;
+      if (auto info = SymbolRegistry::instance().get_symbol_info(id)) {
+        p = prio(info->exchange);
+      }
+      if (p > best_p) {
+        best_p = p;
+        best = id;
+      }
+    }
+    kept.push_back(best);
+    for (uint32_t id : ids) {
+      if (id != best) gmap.erase(id);
+    }
+  }
+  order.swap(kept);
+}
+
 void WatchlistPanel::switch_to_group(const std::string& group_name) {
   auto it = watchlist_groups_.find(group_name);
   if (it != watchlist_groups_.end()) {
     current_group_name_ = group_name;
+
+    // A group restored without its display order rendered ZERO rows: the
+    // row loop iterates the ORDER vector, not the group map.
+    if (get_current_display_order().empty() && !get_current_watchlist().empty()) {
+      auto& order = get_current_display_order();
+      for (const auto& [sid, entry] : get_current_watchlist()) {
+        order.push_back(sid);
+      }
+    }
 
     // Subscribe to all symbols in the new group
     subscribe_to_all_watchlist_symbols();

@@ -17,24 +17,29 @@ StatusBarPanel::StatusBarPanel(const PanelConfig& config,
 }
 
 void StatusBarPanel::update(float dt) {
+  (void)dt;  // FPS is measured on the wall clock in render() — see below.
   update_connection_status();
   update_performance_metrics();
-
-  // Calculate FPS
-  static float frame_time_accumulator = 0.0f;
-  static int frame_count = 0;
-  frame_time_accumulator += dt;
-  frame_count++;
-
-  if (frame_time_accumulator >= 1.0f) {
-    fps_ = frame_count / frame_time_accumulator;
-    frame_time_ms_ = (frame_time_accumulator / frame_count) * 1000.0f;
-    frame_time_accumulator = 0.0f;
-    frame_count = 0;
-  }
 }
 
 void StatusBarPanel::render() {
+  // FPS/frame-time from the WALL CLOCK, ticked once per rendered frame.
+  // The old accumulator summed update()'s dt argument and under load
+  // displayed 119fps while [PERF] measured frame avg 43ms (23fps) — the
+  // metric lied exactly when it mattered ("Perf-S unter Last").
+  {
+    static auto t0 = std::chrono::steady_clock::now();
+    static int frames = 0;
+    ++frames;
+    const auto now = std::chrono::steady_clock::now();
+    const float elapsed = std::chrono::duration<float>(now - t0).count();
+    if (elapsed >= 1.0f) {
+      fps_ = frames / elapsed;
+      frame_time_ms_ = (elapsed / frames) * 1000.0f;
+      t0 = now;
+      frames = 0;
+    }
+  }
   // Status bar should be a fixed bar at the top, not a window
   ImGui::SetNextWindowPos(ImVec2(0, 0));
   ImGui::SetNextWindowSize(ImVec2(ImGui::GetIO().DisplaySize.x, 30));

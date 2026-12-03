@@ -738,7 +738,9 @@ class Session {
           if (serviceByExchangeMap.find(exchange) == serviceByExchangeMap.end()) {
             this->onError(Event::Type::SUBSCRIPTION_STATUS, Message::Type::SUBSCRIPTION_FAILURE,
                           "please enable exchange: " + exchange + " for subscriptionList " + toString(subscriptionList));
-            return;
+            // Skip ONLY this exchange — a batch subscribe must not die
+            // because one venue lacks a compiled-in service.
+            continue;
           }
           serviceByExchangeMap.at(exchange)->subscribe(subscriptionList);
         }
@@ -756,7 +758,7 @@ class Session {
           if (serviceByExchangeMap.find(exchange) == serviceByExchangeMap.end()) {
             this->onError(Event::Type::SUBSCRIPTION_STATUS, Message::Type::SUBSCRIPTION_FAILURE,
                           "please enable exchange: " + exchange + " for subscriptionList " + toString(subscriptionList));
-            return;
+            continue;
           }
           serviceByExchangeMap.at(exchange)->subscribe(subscriptionList);
         }

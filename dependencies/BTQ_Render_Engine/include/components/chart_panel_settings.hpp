@@ -46,7 +46,7 @@ private:
         // ATR configuration
         bool show_atr = false;
 
-        bool show_volume_profile = true;
+        bool show_volume_profile = false;
         bool show_fibonacci = false;
         bool show_crosshair_info = true;
 

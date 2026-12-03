@@ -332,6 +332,28 @@ void MarketDataProcessor::handleOrderbookMessage(
         std::lock_guard<std::mutex> lock(stats_mutex_);
         pair_stats_[key].orderbooks++;
     }
+    // Publish depth into the HotSpine book ring — feeds the BTQ bridge
+    // (OrderbookPanel/DOM/heatmap/footprint liquidity). JSON above already
+    // captured the original order; sort best-first and keep top-N only here.
+    if (hotspine_writer_) {
+        const size_t cap = HotSpine::HOTSPINE_MAX_BOOK_LEVELS;
+        if (!bids.empty())
+            std::partial_sort(bids.begin(), bids.begin() + std::min(bids.size(), cap),
+                              bids.end(),
+                              [](const Level& x, const Level& y) { return x.price > y.price; });
+        if (!asks.empty())
+            std::partial_sort(asks.begin(), asks.begin() + std::min(asks.size(), cap),
+                              asks.end(),
+                              [](const Level& x, const Level& y) { return x.price < y.price; });
+
+        HotSpine::HotOrderbookLevel b[HotSpine::HOTSPINE_MAX_BOOK_LEVELS]{};
+        HotSpine::HotOrderbookLevel a[HotSpine::HOTSPINE_MAX_BOOK_LEVELS]{};
+        const size_t nb = std::min(bids.size(), cap);
+        const size_t na = std::min(asks.size(), cap);
+        for (size_t i = 0; i < nb; ++i) b[i] = HotSpine::HotOrderbookLevel{bids[i].price, bids[i].qty};
+        for (size_t i = 0; i < na; ++i) a[i] = HotSpine::HotOrderbookLevel{asks[i].price, asks[i].qty};
+        hotspine_writer_->writeOrderBook(exchange, symbol, market_type, ts_us, b, nb, a, na);
+    }
     flushOrderbooksIfNeeded();
 }
 

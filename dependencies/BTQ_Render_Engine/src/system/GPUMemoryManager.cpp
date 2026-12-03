@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <mutex>  // For std::lock_guard
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "../../include/vulkan_base_types.hpp"
@@ -57,21 +59,56 @@ MemoryPool::MemoryPool(VkDevice device, VkPhysicalDevice physical_device, VkBuff
   allocInfo.memoryTypeIndex =
       find_memory_type(physical_device, memRequirements.memoryTypeBits, properties);
 
-  if (vkAllocateMemory(device, &allocInfo, nullptr, &pool_memory_) != VK_SUCCESS) {
-    throw std::runtime_error("failed to allocate pool memory!");
+  // VRAM is contended on this host (limbo serves from ~14.7 of 16 GiB):
+  // device-local pool allocs can transiently fail during KV-cache spikes.
+  auto try_alloc = [&]() {
+    for (int attempt = 0; attempt < 15; ++attempt) {  // ~3 s per size step
+      if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      if (vkAllocateMemory(device, &allocInfo, nullptr, &pool_memory_) == VK_SUCCESS) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool ok = try_alloc();
+  // Progressive halving under VRAM pressure: up to 4 steps (floor 8 MB).
+  // Starting with a smaller pool beats crashing on a host where another
+  // client (the serving model) churns the device.
+  for (int step = 0; step < 4 && !ok; ++step) {
+    if (pool_size_ / 2 < 1024ull * 1024ull) break;
+    std::cout << "[GPUMemoryManager] Pool alloc failed — halving pool ("
+              << (pool_size_ / 1024 / 1024) << "MB -> "
+              << (pool_size_ / 2 / 1024 / 1024)
+              << "MB) under VRAM pressure" << std::endl;
+    vkDestroyBuffer(device, pool_buffer_, nullptr);
+    pool_buffer_ = VK_NULL_HANDLE;
+    pool_size_ /= 2;
+    bufferInfo.size = pool_size_;
+    if (vkCreateBuffer(device, &bufferInfo, nullptr, &pool_buffer_) != VK_SUCCESS) {
+      throw std::runtime_error("failed to create pool buffer (halved)!");
+    }
+    vkGetBufferMemoryRequirements(device, pool_buffer_, &memRequirements);
+    allocInfo.allocationSize = memRequirements.size;
+    allocInfo.memoryTypeIndex =
+        find_memory_type(physical_device, memRequirements.memoryTypeBits, properties);
+    ok = try_alloc();
+  }
+  if (!ok) {
+    throw std::runtime_error(
+        "failed to allocate pool memory (halving exhausted)!");
   }
 
   vkBindBufferMemory(device, pool_buffer_, pool_memory_, 0);
 
   if (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
-    if (vkMapMemory(device, pool_memory_, 0, pool_size, 0, &mapped_ptr_) != VK_SUCCESS) {
+    if (vkMapMemory(device, pool_memory_, 0, pool_size_, 0, &mapped_ptr_) != VK_SUCCESS) {
       throw std::runtime_error("failed to map pool memory!");
     }
   } else {
     mapped_ptr_ = nullptr;
   }
 
-  free_blocks_.push_back({0, pool_size});
+  free_blocks_.push_back({0, pool_size_});
 }
 
 MemoryPool::~MemoryPool() {

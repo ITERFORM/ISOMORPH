@@ -376,9 +376,9 @@ void AppearanceSettings::apply_current_theme() {
             style.Colors[ImGuiCol_ResizeGripActive] = ImVec4(0.26f, 0.59f, 0.98f, 0.95f);
             style.Colors[ImGuiCol_Tab] = ImVec4(0.18f, 0.18f, 0.18f, 1.00f);
             style.Colors[ImGuiCol_TabHovered] = ImVec4(0.26f, 0.59f, 0.98f, 0.80f);
-            style.Colors[ImGuiCol_TabActive] = ImVec4(0.20f, 0.20f, 0.20f, 1.00f);
-            style.Colors[ImGuiCol_TabUnfocused] = ImVec4(0.07f, 0.10f, 0.15f, 0.97f);
-            style.Colors[ImGuiCol_TabUnfocusedActive] = ImVec4(0.14f, 0.26f, 0.42f, 1.00f);
+            style.Colors[ImGuiCol_TabSelected] = ImVec4(0.20f, 0.20f, 0.20f, 1.00f);
+            style.Colors[ImGuiCol_TabDimmed] = ImVec4(0.07f, 0.10f, 0.15f, 0.97f);
+            style.Colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.14f, 0.26f, 0.42f, 1.00f);
             style.Colors[ImGuiCol_PlotLines] = ImVec4(0.61f, 0.61f, 0.61f, 1.00f);
             style.Colors[ImGuiCol_PlotLinesHovered] = ImVec4(1.00f, 0.43f, 0.35f, 1.00f);
             style.Colors[ImGuiCol_PlotHistogram] = ImVec4(0.90f, 0.70f, 0.00f, 1.00f);
@@ -433,9 +433,9 @@ void AppearanceSettings::apply_current_theme() {
             style.Colors[ImGuiCol_ResizeGripActive] = ImVec4(0.26f, 0.59f, 0.98f, 0.95f);
             style.Colors[ImGuiCol_Tab] = ImVec4(0.86f, 0.86f, 0.86f, 1.00f);
             style.Colors[ImGuiCol_TabHovered] = ImVec4(0.26f, 0.59f, 0.98f, 0.80f);
-            style.Colors[ImGuiCol_TabActive] = ImVec4(0.76f, 0.76f, 0.76f, 1.00f);
-            style.Colors[ImGuiCol_TabUnfocused] = ImVec4(0.92f, 0.92f, 0.92f, 1.00f);
-            style.Colors[ImGuiCol_TabUnfocusedActive] = ImVec4(0.76f, 0.76f, 0.76f, 1.00f);
+            style.Colors[ImGuiCol_TabSelected] = ImVec4(0.76f, 0.76f, 0.76f, 1.00f);
+            style.Colors[ImGuiCol_TabDimmed] = ImVec4(0.92f, 0.92f, 0.92f, 1.00f);
+            style.Colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.76f, 0.76f, 0.76f, 1.00f);
             style.Colors[ImGuiCol_PlotLines] = ImVec4(0.39f, 0.39f, 0.39f, 1.00f);
             style.Colors[ImGuiCol_PlotLinesHovered] = ImVec4(1.00f, 0.43f, 0.35f, 1.00f);
             style.Colors[ImGuiCol_PlotHistogram] = ImVec4(0.90f, 0.70f, 0.00f, 1.00f);
@@ -490,9 +490,9 @@ void AppearanceSettings::apply_current_theme() {
             style.Colors[ImGuiCol_ResizeGripActive] = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
             style.Colors[ImGuiCol_Tab] = ImVec4(0.00f, 0.00f, 0.00f, 0.50f);
             style.Colors[ImGuiCol_TabHovered] = ImVec4(1.00f, 1.00f, 1.00f, 0.80f);
-            style.Colors[ImGuiCol_TabActive] = ImVec4(0.00f, 0.00f, 0.00f, 1.00f);
-            style.Colors[ImGuiCol_TabUnfocused] = ImVec4(0.00f, 0.00f, 0.00f, 0.50f);
-            style.Colors[ImGuiCol_TabUnfocusedActive] = ImVec4(0.00f, 0.00f, 0.00f, 1.00f);
+            style.Colors[ImGuiCol_TabSelected] = ImVec4(0.00f, 0.00f, 0.00f, 1.00f);
+            style.Colors[ImGuiCol_TabDimmed] = ImVec4(0.00f, 0.00f, 0.00f, 0.50f);
+            style.Colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.00f, 0.00f, 0.00f, 1.00f);
             style.Colors[ImGuiCol_PlotLines] = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
             style.Colors[ImGuiCol_PlotLinesHovered] = ImVec4(0.90f, 0.70f, 0.00f, 1.00f);
             style.Colors[ImGuiCol_PlotHistogram] = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
@@ -562,9 +562,9 @@ void AppearanceSettings::apply_current_theme() {
     style.Colors[ImGuiCol_ResizeGripActive].w *= panel_opacity;
     style.Colors[ImGuiCol_Tab].w *= panel_opacity;
     style.Colors[ImGuiCol_TabHovered].w *= panel_opacity;
-    style.Colors[ImGuiCol_TabActive].w *= panel_opacity;
-    style.Colors[ImGuiCol_TabUnfocused].w *= panel_opacity;
-    style.Colors[ImGuiCol_TabUnfocusedActive].w *= panel_opacity;
+    style.Colors[ImGuiCol_TabSelected].w *= panel_opacity;
+    style.Colors[ImGuiCol_TabDimmed].w *= panel_opacity;
+    style.Colors[ImGuiCol_TabDimmedSelected].w *= panel_opacity;
     style.Colors[ImGuiCol_TextSelectedBg].w *= panel_opacity;
     style.Colors[ImGuiCol_ModalWindowDimBg].w *= panel_opacity;
 }

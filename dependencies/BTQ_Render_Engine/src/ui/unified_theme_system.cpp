@@ -633,7 +633,7 @@ void UnifiedThemeManager::apply_to_imgui() const {
   style.Colors[ImGuiCol_TabHovered] =
       ImVec4(theme.colors.accent_primary[0], theme.colors.accent_primary[1],
              theme.colors.accent_primary[2], theme.colors.accent_primary[3] * 0.6f);
-  style.Colors[ImGuiCol_TabActive] =
+  style.Colors[ImGuiCol_TabSelected] =
       ImVec4(theme.colors.background_panel[0], theme.colors.background_panel[1],
              theme.colors.background_panel[2], theme.colors.background_panel[3]);
   style.Colors[ImGuiCol_PlotLines] =

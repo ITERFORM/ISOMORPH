@@ -64,11 +64,18 @@ class FootprintPanel : public PanelBase {
   void render() override;
 
   uint32_t get_symbol_id() const { return symbol_id_; }
-  void set_symbol_id(uint32_t id) { symbol_id_ = id; }
+  void set_symbol_id(uint32_t id) {
+    symbol_id_ = id;
+    fp_limits_set_ = false;  // re-fit limits for the new symbol's range
+  }
 
   void set_cluster_engine(Analytics::ClusterEngine* engine) {
     cluster_engine_ = engine;
     data_dirty_.store(true, std::memory_order_relaxed);
+  }
+
+  void set_processor(std::shared_ptr<BTQuant::RenderEngine::MarketDataProcessor> p) {
+    processor_ = std::move(p);
   }
 
   // Configuration
@@ -181,6 +188,15 @@ class FootprintPanel : public PanelBase {
 
   // Cluster Engine for advanced imbalance and exhaustion detection (non-owning)
   Analytics::ClusterEngine* cluster_engine_ = nullptr;
+
+  // Owned engine + feed cursor: the panel is the SINGLE WRITER (update
+  // thread) — ClusterCell internals are mutex/atomic-hardened, and the
+  // outer canvas vector is only ever touched here.
+  std::shared_ptr<BTQuant::RenderEngine::MarketDataProcessor> processor_;
+  std::unique_ptr<Analytics::ClusterEngine> engine_owned_;
+  uint32_t engine_symbol_id_ = 0;
+  int64_t last_fed_ts_ = 0;
+  bool fp_limits_set_ = false;
 
   // Rendering Helpers
   ImU32 getCellColor(const FootprintCell& cell, double max_volume = 10000.0) const;

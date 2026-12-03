@@ -1,3 +1,5 @@
+#include "../../include/symbol_registry.hpp"
+
 #include "../../include/components/tpo_panel.hpp"
 
 #include <algorithm>
@@ -57,7 +59,38 @@ static inline int popcount16(uint16_t v) {
 TpoPanel::TpoPanel(const PanelConfig& config) : PanelBase(config) {}
 
 void TpoPanel::update(float /*dt*/) {
-  // No periodic update needed; data read from ClusterEngine on render
+  // Build + feed the ClusterEngine from the live trade stream (render
+  // reads engine.getCanvas(); single writer = this update thread).
+  if (!processor_ || symbol_id_ == 0) return;
+  if (!engine_owned_ || engine_symbol_id_ != symbol_id_) {
+    double tick = 0.0;
+    if (auto info = SymbolRegistry::instance().get_symbol_info(symbol_id_)) {
+      tick = info->tick_size;
+    }
+    auto probe = processor_->getSymbolAnalytics(symbol_id_);
+    const double price =
+        probe.recent_trades.empty() ? 0.0 : probe.recent_trades.back().price;
+    if (tick <= 0.0) {
+      tick = price >= 10000.0 ? 0.1 : price >= 100.0 ? 0.01
+                              : price >= 1.0 ? 0.001 : 0.0001;
+    }
+    engine_owned_ = std::make_unique<Analytics::ClusterEngine>(tick);
+    engine_symbol_id_ = symbol_id_;
+    last_fed_ts_ = 0;
+    set_cluster_engine(engine_owned_.get());
+  }
+  auto analytics = processor_->getSymbolAnalytics(symbol_id_);
+  for (const auto& t : analytics.recent_trades) {
+    if (static_cast<int64_t>(t.timestamp) <= last_fed_ts_) continue;
+    MarketData::Trade mt{};
+    mt.timestamp_us = static_cast<int64_t>(t.timestamp);
+    mt.price = t.price;
+    mt.quantity = t.size;
+    mt.side = t.is_buy ? "buy" : "sell";
+    mt.is_buyer_maker = !t.is_buy;
+    engine_owned_->process_trade(mt);  // fills VolumeNode canvas (TPO source)
+    last_fed_ts_ = static_cast<int64_t>(t.timestamp);
+  }
 }
 
 // ==========================================================================
@@ -240,6 +273,9 @@ void TpoPanel::render() {
   }
   if (max_bracket < 1) max_bracket = 16;
   double x_max = static_cast<double>(max_bracket) + 1.0;
+  // Crosshair y is mapped INSIDE the plot: PlotToPixels outside a plot
+  // (null CurrentPlot) SEGV'd once the engine produced data.
+  float crosshair_y = -1.0f;
 
   // ---- ImPlot ----
   if (ImPlot::BeginPlot("##TPOProfile", ImVec2(-1, -1),
@@ -355,6 +391,13 @@ void TpoPanel::render() {
       }
     }
 
+    if (BTQuant::crosshair_active_for(symbol_id_)) {
+      double ch = BTQuant::load_crosshair_price(symbol_id_);
+      if (ch > 0.0 && ch >= price_min && ch <= price_max) {
+        crosshair_y = ImPlot::PlotToPixels(0.0, ch).y;
+      }
+    }
+
     ImPlot::EndPlot();
   }
 
@@ -365,16 +408,13 @@ void TpoPanel::render() {
                      va.poc_price, va.vah, va.val, va.session_high, va.session_low);
 
   // ---- Phase 7.1 crosshair reader: draw a dashed hline at the shared price ----
-  if (BTQuant::crosshair_active_for(symbol_id_)) {
-    double ch_price = BTQuant::load_crosshair_price(symbol_id_);
-    if (ch_price > 0.0 && ch_price >= price_min && ch_price <= price_max) {
-      ImVec2 panel_min = ImGui::GetWindowPos();
-      ImVec2 panel_max = { panel_min.x + ImGui::GetWindowWidth(),
-                           panel_min.y + ImGui::GetWindowHeight() };
-      float y = ImPlot::PlotToPixels(0.0, ch_price).y;
-      BTQuant::render_dashed_hline(ImGui::GetWindowDrawList(),
-                                   panel_min.x + 30.0f, panel_max.x - 10.0f, y);
-    }
+  if (crosshair_y > 0.0f) {
+    ImVec2 panel_min = ImGui::GetWindowPos();
+    ImVec2 panel_max = { panel_min.x + ImGui::GetWindowWidth(),
+                         panel_min.y + ImGui::GetWindowHeight() };
+    BTQuant::render_dashed_hline(ImGui::GetWindowDrawList(),
+                                 panel_min.x + 30.0f, panel_max.x - 10.0f,
+                                 crosshair_y);
   }
 
   // ---- Phase 7.4: TSC latency record (per-frame) ----

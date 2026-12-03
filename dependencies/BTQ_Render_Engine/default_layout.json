@@ -1,13 +1,13 @@
 {
     "grid": {
-        "columns": 3,
-        "rows": 5
+        "columns": 4,
+        "rows": 4
     },
     "panels": [
         {
             "grid_height": 1,
             "grid_width": 1,
-            "grid_x": 2,
+            "grid_x": 3,
             "grid_y": 3,
             "position": [
                 0.0,
@@ -24,34 +24,43 @@
         },
         {
             "grid_height": 1,
-            "grid_width": 1,
-            "grid_x": 1,
+            "grid_width": 2,
+            "grid_x": 2,
             "grid_y": 3,
             "position": [
-                640.0,
-                660.0
+                960.0,
+                782.25
             ],
+            "settings": {
+                "auto_scale_price": true,
+                "enable_fade_out": false,
+                "heatmap_intensity": 1.0,
+                "large_order_threshold": 10.0,
+                "price_bins": 100,
+                "price_range": 0.02,
+                "symbol_id": 4179764808
+            },
             "size": [
-                640.0,
-                210.0
+                960.0,
+                250.75
             ],
             "symbol": "",
-            "title": "Risk",
-            "type": 8,
+            "title": "DOM Depth",
+            "type": 2,
             "visible": true
         },
         {
             "grid_height": 1,
             "grid_width": 1,
-            "grid_x": 0,
+            "grid_x": 1,
             "grid_y": 3,
             "position": [
-                0.0,
-                660.0
+                480.0,
+                782.25
             ],
             "size": [
-                640.0,
-                210.0
+                480.0,
+                250.75
             ],
             "symbol": "",
             "title": "Positions",
@@ -61,15 +70,15 @@
         {
             "grid_height": 1,
             "grid_width": 1,
-            "grid_x": 2,
-            "grid_y": 2,
+            "grid_x": 0,
+            "grid_y": 3,
             "position": [
-                1280.0,
-                450.0
+                0.0,
+                782.25
             ],
             "size": [
-                640.0,
-                210.0
+                480.0,
+                250.75
             ],
             "symbol": "",
             "title": "Orders",
@@ -79,15 +88,54 @@
         {
             "grid_height": 1,
             "grid_width": 1,
+            "grid_x": 3,
+            "grid_y": 2,
+            "position": [
+                1440.0,
+                531.5
+            ],
+            "settings": {
+                "symbol_id": 4179764808
+            },
+            "size": [
+                480.0,
+                250.75
+            ],
+            "symbol": "",
+            "title": "TPO",
+            "type": 19,
+            "visible": true
+        },
+        {
+            "grid_height": 1,
+            "grid_width": 1,
+            "grid_x": 2,
+            "grid_y": 2,
+            "position": [
+                960.0,
+                531.5
+            ],
+            "size": [
+                480.0,
+                250.75
+            ],
+            "symbol": "",
+            "title": "BTCUSDT Orderbook",
+            "type": 10,
+            "visible": true
+        },
+        {
+            "grid_height": 1,
+            "grid_width": 1,
             "grid_x": 1,
             "grid_y": 2,
             "position": [
-                640.0,
-                450.0
+                480.0,
+                531.5
             ],
             "size": [
-                640.0,
-                210.0
+                480.0,
+                250.75
             ],
             "symbol": "",
             "title": "Time & Sales",
@@ -101,11 +149,11 @@
             "grid_y": 2,
             "position": [
                 0.0,
-                450.0
+                531.5
             ],
             "size": [
-                640.0,
-                210.0
+                480.0,
+                250.75
             ],
             "symbol": "",
             "title": "Watchlist",
@@ -115,19 +163,37 @@
         {
             "grid_height": 2,
             "grid_width": 1,
-            "grid_x": 2,
+            "grid_x": 3,
             "grid_y": 0,
             "position": [
-                1280.0,
+                1440.0,
                 30.0
             ],
             "size": [
-                640.0,
-                420.0
+                480.0,
+                501.5
             ],
             "symbol": "",
-            "title": "BTCUSDT Orderbook",
-            "type": 10,
+            "title": "Volume Profile",
+            "type": 14,
+            "visible": true
+        },
+        {
+            "grid_height": 2,
+            "grid_width": 1,
+            "grid_x": 2,
+            "grid_y": 0,
+            "position": [
+                960.0,
+                30.0
+            ],
+            "size": [
+                480.0,
+                501.5
+            ],
+            "symbol": "",
+            "title": "Footprint",
+            "type": 18,
             "visible": true
         },
         {
@@ -140,11 +206,11 @@
                 30.0
             ],
             "size": [
-                1280.0,
-                420.0
+                960.0,
+                501.5
             ],
             "symbol": "",
-            "title": "Price Chart",
+            "title": "BTCUSDT Chart [1s]",
             "type": 0,
             "visible": true
         }

@@ -1,7 +1,9 @@
 // #define VK_USE_PLATFORM_XLIB_KHR
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 #include "../../include/vulkan_base_types.hpp"
@@ -16,8 +18,10 @@ VulkanCore::VulkanCore(const VulkanDashboardConfig& config) : config_(config) {}
 VulkanCore::~VulkanCore() { cleanup(); }
 
 void VulkanCore::initialize(GLFWwindow* window, uint32_t width, uint32_t height) {
+  std::cout << "[DBG] vk initialize top" << std::endl;
   // Basic Vulkan initialization logic
   create_instance();
+  std::cout << "[DBG] vk instance ok" << std::endl;
   create_surface(window);
   select_physical_device();
   create_logical_device();
@@ -41,24 +45,46 @@ void VulkanCore::initialize(GLFWwindow* window, uint32_t width, uint32_t height)
 }
 
 void VulkanCore::cleanup() {
-  cleanup_swapchain();
-  cleanup_imgui(); // This now properly cleans up the imgui descriptor pool
+  // Idempotent: VulkanDashboard::shutdown() now calls cleanup() while the X
+  // connection is still alive, and ~VulkanCore runs it again. Without this
+  // guard the second pass destroyed already-destroyed handles — glibc
+  // "double free or corruption (!prev)" / NVIDIA abort inside vkDestroyDevice.
+  if (device_ != VK_NULL_HANDLE) {
+    cleanup_swapchain();
+    cleanup_imgui(); // This now properly cleans up the imgui descriptor pool
 
-  vkDestroySampler(device_, default_sampler_, nullptr);
-  vkDestroyDescriptorPool(device_, descriptor_pool_, nullptr);
-  // imgui_descriptor_pool_ is already cleaned up in cleanup_imgui()
+    // Destroy device-owning sub-objects FIRST: MemoryPool::~MemoryPool()
+    // calls vkDeviceWaitIdle(device_) on its OWN device copy — if the pools
+    // outlive the device they log "vkDeviceWaitIdle: Invalid device" during
+    // member unwind (the last loader error on shutdown).
+    memory_manager_.reset();
 
-  for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-    vkDestroySemaphore(device_, render_finished_semaphores_[i], nullptr);
-    vkDestroySemaphore(device_, image_available_semaphores_[i], nullptr);
-    vkDestroyFence(device_, in_flight_fences_[i], nullptr);
+    vkDestroySampler(device_, default_sampler_, nullptr);
+    default_sampler_ = VK_NULL_HANDLE;
+    vkDestroyDescriptorPool(device_, descriptor_pool_, nullptr);
+    descriptor_pool_ = VK_NULL_HANDLE;
+    // imgui_descriptor_pool_ is already cleaned up in cleanup_imgui()
+
+    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+      vkDestroySemaphore(device_, render_finished_semaphores_[i], nullptr);
+      vkDestroySemaphore(device_, image_available_semaphores_[i], nullptr);
+      vkDestroyFence(device_, in_flight_fences_[i], nullptr);
+    }
+
+    vkDestroyCommandPool(device_, command_pool_, nullptr);
+    command_pool_ = VK_NULL_HANDLE;
+
+    vkDestroyDevice(device_, nullptr);
+    device_ = VK_NULL_HANDLE;
   }
-
-  vkDestroyCommandPool(device_, command_pool_, nullptr);
-
-  vkDestroyDevice(device_, nullptr);
-  vkDestroySurfaceKHR(instance_, surface_, nullptr);
-  vkDestroyInstance(instance_, nullptr);
+  if (surface_ != VK_NULL_HANDLE && instance_ != VK_NULL_HANDLE) {
+    vkDestroySurfaceKHR(instance_, surface_, nullptr);
+    surface_ = VK_NULL_HANDLE;
+  }
+  if (instance_ != VK_NULL_HANDLE) {
+    vkDestroyInstance(instance_, nullptr);
+    instance_ = VK_NULL_HANDLE;
+  }
 }
 
 void VulkanCore::RecreateSwapchain() {
@@ -460,11 +486,28 @@ void VulkanCore::create_swapchain(uint32_t width, uint32_t height) {
   }
 
   VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
-  for (const auto& availablePresentMode : presentModes) {
-    if (availablePresentMode == VK_PRESENT_MODE_MAILBOX_KHR) {
-      presentMode = availablePresentMode;
-      break;
+  if (config_.vsync) {
+    // VSync: MAILBOX (uncapped, GPU-gedrosselt) bevorzugt, sonst FIFO-Takt
+    for (const auto& m : presentModes) {
+      if (m == VK_PRESENT_MODE_MAILBOX_KHR) { presentMode = m; break; }
     }
+  } else {
+    // Kein VSync: niedrigste Latenz — IMMEDIATE, dann FIFO_RELAXED, sonst FIFO
+    for (const auto& m : presentModes) {
+      if (m == VK_PRESENT_MODE_IMMEDIATE_KHR) { presentMode = m; break; }
+    }
+    if (presentMode == VK_PRESENT_MODE_FIFO_KHR) {
+      for (const auto& m : presentModes) {
+        if (m == VK_PRESENT_MODE_FIFO_RELAXED_KHR) { presentMode = m; break; }
+      }
+    }
+  }
+  {
+    const char* name = presentMode == VK_PRESENT_MODE_MAILBOX_KHR  ? "MAILBOX (uncapped, GPU-gedrosselt)"
+                     : presentMode == VK_PRESENT_MODE_FIFO_KHR     ? "FIFO (vsync, Bildrate)"
+                     : presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE (ohne Vsync)"
+                                                                   : "OTHER";
+    std::cout << "[VulkanCore] PresentMode: " << name << "\n";
   }
 
   if (capabilities.currentExtent.width != UINT32_MAX) {
@@ -518,7 +561,14 @@ void VulkanCore::create_swapchain(uint32_t width, uint32_t height) {
   createInfo.presentMode = presentMode;
   createInfo.clipped = VK_TRUE;
 
-  if (vkCreateSwapchainKHR(device_, &createInfo, nullptr, &swapchain_) != VK_SUCCESS) {
+  // Same contention physics as the pool/depth allocs: probe for ~6 s
+  // before giving up (the serving model spikes the device for seconds).
+  VkResult swap_res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  for (int attempt = 0; attempt < 75 && swap_res != VK_SUCCESS; ++attempt) {
+    if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    swap_res = vkCreateSwapchainKHR(device_, &createInfo, nullptr, &swapchain_);
+  }
+  if (swap_res != VK_SUCCESS) {
     throw std::runtime_error("failed to create swapchain!");
   }
 
@@ -827,6 +877,26 @@ void VulkanCore::init_imgui() {
   std::cout << "[VulkanCore] init_imgui: DescPool=" << descriptor_pool_
             << " RenderPass=" << render_pass_ << std::endl;
 
+  // A+++ typography: the implicit ProggyClean bitmap font is the biggest
+  // "dev ImGui" tell. JetBrains Mono gives crisp glyphs and tabular
+  // figures for price/size columns. Must happen before backend init
+  // (the font texture is uploaded from the atlas there).
+  {
+    ImGuiIO& io = ImGui::GetIO();
+    io.Fonts->Clear();
+    ImFontConfig font_cfg;
+    font_cfg.OversampleH = 2;
+    font_cfg.OversampleV = 1;
+    const bool ok =
+        io.Fonts->AddFontFromFileTTF("/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+                                     14.5f, &font_cfg) != nullptr;
+    if (!ok) {
+      io.Fonts->AddFontFromFileTTF("/usr/share/fonts/TTF/DejaVuSans.ttf",
+                                   14.5f, &font_cfg);
+    }
+    std::cout << "[VulkanCore] UI font: JetBrains Mono 14.5px" << std::endl;
+  }
+
   // Create a separate descriptor pool for ImGui
   VkDescriptorPoolSize pool_sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLER, 1000},
                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1000},
@@ -1133,8 +1203,39 @@ void VulkanCore::create_depth_resources() {
   allocInfo.memoryTypeIndex =
       find_memory_type(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-  if (vkAllocateMemory(device_, &allocInfo, nullptr, &depth_memory_) != VK_SUCCESS) {
-    throw std::runtime_error("failed to allocate depth image memory!");
+  // VRAM is contended on this host (limbo serves from ~14.7 of 16 GiB):
+  // a single vkAllocateMemory can transiently fail while the model churns
+  // its KV cache. Retry briefly, then fall back to D16 (half the bytes).
+  auto try_alloc = [this, &allocInfo]() {
+    // Saturation windows on this host run LONGER than 1 s (the serving
+    // model holds the device for tens of seconds in bursts) — probe ~12 s.
+    for (int attempt = 0; attempt < 90; ++attempt) {
+      if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      if (vkAllocateMemory(device_, &allocInfo, nullptr, &depth_memory_) == VK_SUCCESS) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool allocated = try_alloc();
+  if (!allocated && depthFormat != VK_FORMAT_D16_UNORM) {
+    std::cout << "[VulkanCore] Depth alloc failed — retrying as D16 (VRAM pressure)"
+              << std::endl;
+    vkDestroyImage(device_, depth_image_, nullptr);
+    depth_image_ = VK_NULL_HANDLE;
+    depthFormat = VK_FORMAT_D16_UNORM;
+    imageInfo.format = depthFormat;
+    if (vkCreateImage(device_, &imageInfo, nullptr, &depth_image_) != VK_SUCCESS) {
+      throw std::runtime_error("failed to create depth image (D16 fallback)!");
+    }
+    vkGetImageMemoryRequirements(device_, depth_image_, &memRequirements);
+    allocInfo.allocationSize = memRequirements.size;
+    allocInfo.memoryTypeIndex =
+        find_memory_type(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    allocated = try_alloc();
+  }
+  if (!allocated) {
+    throw std::runtime_error("failed to allocate depth image memory (retries + D16 exhausted)!");
   }
 
   vkBindImageMemory(device_, depth_image_, depth_memory_, 0);

@@ -16,6 +16,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-error -Wno-deprecated-declarations"
 # Find Dependencies
 find_package(Vulkan REQUIRED)
 find_package(Threads REQUIRED)
+# The docking-branch imgui_impl_glfw backend calls Xlib directly for
+# multi-viewport support (XInternAtom/XChangeProperty/XChangeWindowAttributes/
+# XFlush) — linking bare `glfw` does not satisfy those at static link time.
+find_package(X11 REQUIRED)
 
 # Find GLSL compiler
 find_program(GLSLC glslc)
@@ -30,12 +34,21 @@ FetchContent_Declare(json GIT_REPOSITORY https://github.com/nlohmann/json.git GI
 FetchContent_Declare(concurrentqueue GIT_REPOSITORY https://github.com/cameron314/concurrentqueue.git GIT_TAG v1.0.4)
 FetchContent_Declare(readerwriterqueue GIT_REPOSITORY https://github.com/cameron314/readerwriterqueue.git GIT_TAG v1.0.6)
 
-# ImGui Docking Branch
-FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui.git GIT_TAG docking)
+# Pinned, not floating: the `docking` branch head renames/obsoletes public
+# enum entries (ImGuiCol_TabActive/TabUnfocused/TabUnfocusedActive →
+# TabSelected/TabDimmed/TabDimmedSelected since 1.90.9; aliases are gone in
+# 1.93). Code is MODERNIZED to the current era (19 call sites in theme_manager,
+# watchlist_panel, appearance_settings, unified_theme_system renamed), so this
+# pins the same version as btquant_vulkan: v1.93.1-docking. The obsolete-name
+# dependency (and the old era-match shortcut) is gone. implot stays at v0.17 —
+# the code uses the classic ImPlotCol_*/ImPlotStyleVar_* API that v1.x replaced
+# with ImPlotProp_*; v0.17 compiles clean against imgui 1.93.1 (matrix-verified).
+FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui.git GIT_TAG v1.93.1-docking GIT_SHALLOW TRUE)
 
-# ImPlot
-FetchContent_Declare(implot GIT_REPOSITORY https://github.com/epezent/implot.git GIT_TAG master)
-
+# implot master (v1.2 WIP) replaced ImPlotCol_*/ImPlotStyleVar_* with the
+# ImPlotProp_* system — this code uses the classic API (ImPlotCol_Fill,
+# ImPlotStyleVar_LineWeight, ...), which v0.17 is the newest tag to carry.
+FetchContent_Declare(implot GIT_REPOSITORY https://github.com/epezent/implot.git GIT_TAG v0.17 GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(glm json concurrentqueue readerwriterqueue imgui implot)
 
 # Path Configuration
@@ -416,6 +429,7 @@ find_package(TBB REQUIRED)
 target_link_libraries(BTQuantTerminal PRIVATE
     Vulkan::Vulkan
     glfw
+    X11::X11
     dl
     pthread
     TBB::tbb

@@ -16,6 +16,9 @@ class TpoPanel : public PanelBase {
 
   // Set the cluster engine to read TPO data from
   void set_cluster_engine(Analytics::ClusterEngine* engine) { cluster_engine_ = engine; }
+  void set_processor(std::shared_ptr<BTQuant::RenderEngine::MarketDataProcessor> p) {
+    processor_ = std::move(p);
+  }
 
   uint32_t get_symbol_id() const { return symbol_id_; }
   void set_symbol_id(uint32_t id) {
@@ -45,6 +48,13 @@ class TpoPanel : public PanelBase {
  private:
   uint32_t symbol_id_ = 0;
   Analytics::ClusterEngine* cluster_engine_ = nullptr;
+  // Owned engine + feed cursor: TPO reads engine.getCanvas() — without a
+  // feed the panel showed "Set ClusterEngine on this panel" forever
+  // (same wiring hole the footprint had).
+  std::shared_ptr<BTQuant::RenderEngine::MarketDataProcessor> processor_;
+  std::unique_ptr<Analytics::ClusterEngine> engine_owned_;
+  uint32_t engine_symbol_id_ = 0;
+  int64_t last_fed_ts_ = 0;
 
   // UI toggle state (was 4x static locals in render() — every TpoPanel
   // instance now keeps its own toggles instead of sharing a single global).

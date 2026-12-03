@@ -203,4 +203,4 @@ class NRK(BaseStrategy):
         if curr_key == prev_key:
             return
         self.report_positions()
-        self._log_view()
+        # self._log_view()

@@ -164,6 +164,18 @@ def _type_line(text: str, delay: float = 0.01, out=None) -> None:
     print(file=out)
 
 
+def _ptu_enabled(out=None) -> bool:
+    """The art is a joke, not telemetry: opt-in via BTQ_PTU=1 and a real tty."""
+    flag = os.environ.get("BTQ_PTU", "").strip().lower()
+    if flag not in ("1", "true", "yes", "on"):
+        return False
+    stream = out if out is not None else sys.stdout
+    try:
+        return bool(stream.isatty())
+    except Exception:
+        return False
+
+
 def ptu(
     cycles: int = 1,
     art_delay: float = 0.02,
@@ -172,6 +184,8 @@ def ptu(
 ) -> None:
     if out is None:
         out = sys.stdout
+    if not _ptu_enabled(out):
+        return
 
     for _ in range(cycles):
         for line in ART.splitlines():
@@ -228,6 +242,9 @@ def run_with_ptu_front(
     duration: float = 10.0,
     **kwargs,
 ) -> Any:
+    if not _ptu_enabled():
+        return target(*args, **kwargs)
+
     orig_stdout = sys.stdout
     wrapper = PTUStdout(orig_stdout)
     sys.stdout = wrapper

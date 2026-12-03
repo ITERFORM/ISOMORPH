@@ -7,6 +7,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <deque>
 
 #include "../data/data_types.hpp"  // defines OHLCVCandle
 #include "hotspine_data_bridge.hpp"
@@ -38,6 +39,19 @@ struct ChartInstance {
   // Volume profile data
   std::vector<float> vp_prices;
   std::vector<float> vp_volumes;
+
+  // Liquidity heatmap (coinwise bands): cells merged from the bridge book
+  // ring across rebuilds — key = (candle_idx << 32) | price_bucket.
+  struct HeatPoint {
+    uint32_t candle = 0;  // index into dates[]
+    float price = 0.f;    // bucket CENTER price
+    float size = 0.f;     // max resting size in that bucket
+  };
+  std::unordered_map<uint64_t, float> heat_cells;  // packed(candle<<32|bucket)
+  std::vector<HeatPoint> heat;                      // emit for rendering
+  float heat_max = 1.f;
+  float heat_bucket = 0.f;      // bucket height in price units
+  uint64_t last_populate_ts = 0;  // current-candle ts of the last populate
 };
 
 class ChartManager {
@@ -59,6 +73,9 @@ class ChartManager {
 
   void update();
   void populate_chart_data(uint32_t chart_id);
+  // Budget queue: heavy populates deferred (kPopulatePerFrame/frame) —
+  // whole-second candle flips qualify all ~95 TF_1s charts in ONE frame.
+  std::deque<uint32_t> pending_populate_;
 
   // Helper to map symbol name to ID
   std::optional<uint32_t> getSymbolId(const std::string& symbol_name) const;
@@ -83,6 +100,7 @@ class ChartManager {
   // Symbol name to ID mapping (cached for performance)
   mutable std::unordered_map<std::string, uint32_t> symbol_id_map_;
   mutable std::mutex id_map_mutex_;
+  std::unordered_map<uint32_t, int64_t> heat_last_build_ms_;
 };
 
 }  // namespace BTQuant

@@ -17,6 +17,9 @@ void TradingPositionsPanel::initialize() { PanelBase::initialize(); }
 void TradingPositionsPanel::render() {
   begin_panel_window();
 
+  if (position_manager_ && position_manager_->get_all_positions().empty()) {
+    ImGui::TextDisabled("No open positions — fills appear here.");
+  }
   if (ImGui::BeginTable("PositionsTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
     ImGui::TableSetupColumn("Symbol");
     ImGui::TableSetupColumn("Side");

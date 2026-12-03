@@ -43,8 +43,10 @@ struct alignas(64) HotOrderbookSnapshot {
   uint8_t bids_count;
   uint8_t asks_count;
   uint8_t padding[2];
-  std::array<HotOrderbookLevel, 200> bids;
-  std::array<HotOrderbookLevel, 200> asks;
+  // Unified contract: 64 levels/side — MUST match ccapi hotspine_layout.hpp
+  // (slot 2112 B, alignas 64) and backtrader/hotspine/reader.py.
+  std::array<HotOrderbookLevel, 64> bids;
+  std::array<HotOrderbookLevel, 64> asks;
 };
 
 struct SharedMemoryHeader {
@@ -130,7 +132,11 @@ class HotSpineDataBridge {
   [[nodiscard]] std::vector<uint32_t> getActiveSymbols() const;
 
   // Get views into live data (C++26 optimized)
-  [[nodiscard]] std::span<const HotTrade> getTradeBuffer() const;
+    [[nodiscard]] std::span<const HotTrade> getTradeBuffer() const;
+    // Modulo-Positionen der Writer (für window-gelesene Consumer wie der
+    // OrderbookPanel — die nicht den ganzen Ring pro Frame scannen sollen).
+    [[nodiscard]] uint64_t tradeWriteIndex() const;
+    [[nodiscard]] uint64_t bookWriteIndex() const;
   [[nodiscard]] std::span<const HotOrderbookSnapshot> getBookBuffer() const;
 
   // Get symbol information from registry

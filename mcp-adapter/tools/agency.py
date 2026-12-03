@@ -25,30 +25,54 @@ def agency_status(_args) -> dict:
         "script_size_kb": round(AGENCY_SCRIPT.stat().st_size / 1024, 1) if AGENCY_SCRIPT.exists() else 0,
     }
 
-    # Config
+    # Config — read in a FRESH interpreter. The MCP server used to import
+    # `autonomous_agency.config` in-process, so after the local-only model
+    # switch it kept printing the pre-edit provider from its own module
+    # cache. A subprocess probe cannot lag the code on disk, and the
+    # `_assert_local_endpoint` call makes the probe fail loudly if anyone
+    # ever points the agency at a public host.
     try:
-        sys.path.insert(0, str(BTQUANT_ROOT))
-        from autonomous_agency.config import AgencyConfig
-        cfg = AgencyConfig()
-        status["config"] = {
-            "ai_model": cfg.ai_model_name,
-            "live_exchange": cfg.live_exchange,
-            "live_trading_enabled": cfg.enable_live_trading,
-            "min_sharpe": cfg.min_sharpe_ratio,
-            "max_drawdown": cfg.max_drawdown_limit,
-            "cycle_interval_h": cfg.cycle_interval_hours,
-            "strategies_dir": cfg.strategies_dir,
-        }
+        probe = "\n".join([
+            "import json",
+            "from autonomous_agency.config import AgencyConfig",
+            "from autonomous_agency.llm_adapter import LLMConfig, _assert_local_endpoint",
+            "c = AgencyConfig()",
+            "l = LLMConfig()",
+            "_assert_local_endpoint(c.ai_model_endpoint)",
+            "_assert_local_endpoint(l.base_url)",
+            "print(json.dumps({",
+            "  'ai_model': c.ai_model_name,",
+            "  'ai_endpoint': c.ai_model_endpoint,",
+            "  'llm_base_url': l.base_url,",
+            "  'llm_model': l.model,",
+            "  'live_exchange': c.live_exchange,",
+            "  'live_trading_enabled': c.enable_live_trading,",
+            "  'min_sharpe': c.min_sharpe_ratio,",
+            "  'max_drawdown': c.max_drawdown_limit,",
+            "  'cycle_interval_h': c.cycle_interval_hours,",
+            "  'strategies_dir': c.strategies_dir,",
+            "}))",
+        ])
+        r = subprocess.run([sys.executable, "-c", probe],
+                           capture_output=True, text=True, timeout=20,
+                           cwd=str(BTQUANT_ROOT))
+        if r.returncode != 0:
+            status["config_error"] = (r.stderr or "config probe failed").strip()[-400:]
+        else:
+            cfg = json.loads(r.stdout)
+            cfg["model_policy"] = "local llama.cpp only (external providers refused)"
+            status["config"] = cfg
     except Exception as e:
         status["config_error"] = str(e)
-
-    # Process
+    # Running agency loops, discovered by a fresh pgrep (a cached handle in
+    # the MCP server could lag the live process table).
     try:
-        r = subprocess.run(["pgrep", "-f", "run_agency.py"], capture_output=True, text=True, timeout=5)
-        pids = r.stdout.strip().split()
-        status["running_pids"] = pids if pids[0] else []
+        r = subprocess.run(["pgrep", "-f", "run_agency"], capture_output=True, text=True, timeout=5)
+        pids = [line for line in r.stdout.splitlines() if line.strip()]
+        if pids:
+            status["running_pids"] = pids
     except Exception:
-        status["running_pids"] = []
+        pass
 
     # Log file
     log_path = BTQUANT_ROOT / "autonomous_agency.log"

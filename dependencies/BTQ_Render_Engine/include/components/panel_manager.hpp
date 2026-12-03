@@ -80,6 +80,15 @@ class PanelManager {
 
   // Symbol propagation
   void set_active_symbol(uint32_t symbol_id, const std::string& symbol_name);
+  void queue_layout_preset(LayoutPreset preset);
+  void resolve_startup_symbol();
+  // Push the stored global symbol to every existing panel (no idempotence
+  // guard): used when a NEW panel is created after a selection was made.
+  void propagate_active_symbol();
+  uint32_t get_active_symbol_id() const { return active_symbol_id_; }
+  const std::string& get_active_symbol_name() const { return active_symbol_name_; }
+  // Route a panel's own symbol pickers into set_active_symbol.
+  void wire_symbol_change_callbacks(PanelBase* panel);
 
   // Callback management
   void register_panel_added_callback(PanelAddedCallback callback);
@@ -124,6 +133,11 @@ class PanelManager {
   std::unique_ptr<ContextMenuManager> context_menu_manager_;
   std::unique_ptr<RenderEngine::StrategyBuilder> strategy_builder_;
   GridLayout grid_layout_;
+  // Deferred to the first frame: preset geometry + startup symbol need
+  // the REAL DisplaySize / a live feed, both unavailable pre-loop.
+  int pending_preset_ = -1;
+  bool startup_symbol_done_ = false;
+  int startup_symbol_attempts_ = 0;
   std::unordered_map<uint32_t, std::unique_ptr<PanelBase>> panels_;
   uint32_t next_panel_id_ = 1;
 

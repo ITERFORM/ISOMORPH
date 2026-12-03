@@ -1,5 +1,7 @@
 #include "../../include/components/panel_manager.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <unordered_map>
@@ -83,10 +85,39 @@ void PanelManager::initialize() {
 }
 
 void PanelManager::update(float dt) {
+  // TEMP [UPROF]: per-panel update() cost. ws_update sits at ~9 ms in the
+  // [PHASE] log and the render profiler cannot see update(); printed ~2 s.
+  static std::unordered_map<std::string, double> acc;
+  static int up_frames = 0;
+  const auto t_start = std::chrono::steady_clock::now();
+
   chart_manager_->update();
+  {
+    const double u_cm = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_start)
+                            .count();
+    acc["(chart_manager)"] += u_cm;
+  }
 
   for (auto& [id, panel] : panels_) {
+    const auto t_p = std::chrono::steady_clock::now();
     panel->update(dt);
+    const double u_pm = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_p)
+                            .count();
+    acc[panel->get_config().title] += u_pm;
+  }
+  if (++up_frames >= 120) {
+    up_frames = 0;
+    std::vector<std::pair<std::string, double>> rows(acc.begin(), acc.end());
+    std::sort(rows.begin(), rows.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::cout << "[UPROF] update top5:";
+    for (size_t i = 0; i < rows.size() && i < 5; ++i) {
+      std::cout << "  | " << rows[i].first << "=" << rows[i].second;
+    }
+    std::cout << " ms" << std::endl;
+    acc.clear();
   }
 }
 
@@ -96,6 +127,16 @@ void PanelManager::render() {
   if (current_size.x > 0 && current_size.y > 0) {
     dashboard_size_ = current_size;
   }
+
+  // One-shot work that must run with the REAL DisplaySize (pre-loop it is
+  // still the 1080 default while the drawable is 1033 — preset geometry
+  // computed early overhung the bottom row; the startup BTC pick is
+  // frame-polled here instead of blocking main with sleeps).
+  if (pending_preset_ >= 0) {
+    apply_layout_preset(static_cast<LayoutPreset>(pending_preset_));
+    pending_preset_ = -1;
+  }
+  resolve_startup_symbol();
 
   // Use panel culling to avoid rendering off-screen or minimized panels
   RenderEngine::PanelCuller culler;
@@ -132,17 +173,61 @@ void PanelManager::render() {
   }
 
   // Render only the visible panels
+  // TEMP [RPROF]: per-panel RENDER cost — the [PHASE] widgets slot is
+  // 12.7 ms of a 16 ms frame and update() profiling alone cannot see it.
+  static std::unordered_map<std::string, double> racc;
+  static int rprof_frames = 0;
+  // [RSPIKE]: permanent frame-top watcher — gui-side residual variance
+  // (4.8-9.2ms vs panel-mean2.2) needs the panel of THAT frame.
+  // Silent while healthy, ≤1 line/s, no print cap.
+  static std::unordered_map<std::string, double> rframe;
+  static double rframe_sum = 0;
+  static std::chrono::steady_clock::time_point rs_last{};
   for (const auto* panel : visible_panels) {
     uint32_t panel_id = panel_to_id.at(panel);  // Safe lookup with at()
 
     // Start timing the panel render
     BTQuant::g_panel_profiler.start_panel_render(panel_id, panel->get_title());
 
+    const auto r_t0 = std::chrono::steady_clock::now();
     // Cast back to non-const pointer to call render (since render() is non-const)
     const_cast<BTQuant::PanelBase*>(panel)->render();
+    const double r_pm = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - r_t0)
+                            .count();
+    racc[panel->get_title()] += r_pm;
+    rframe[panel->get_title()] += r_pm;
+    rframe_sum += r_pm;
 
     // End timing the panel render
     BTQuant::g_panel_profiler.end_panel_render(panel_id);
+  }
+  if (rframe_sum > 10.0) {
+    const auto rs_now = std::chrono::steady_clock::now();
+    if (rs_now - rs_last > std::chrono::milliseconds(1000)) {
+      rs_last = rs_now;
+      std::vector<std::pair<std::string, double>> rows(rframe.begin(), rframe.end());
+      std::sort(rows.begin(), rows.end(),
+                [](const auto& a, const auto& b) { return a.second > b.second; });
+      std::cout << "[RSPIKE] sum=" << rframe_sum;
+      for (size_t i = 0; i < rows.size() && i < 4; ++i)
+        std::cout << " | " << rows[i].first << "=" << rows[i].second;
+      std::cout << " ms" << std::endl;
+    }
+  }
+  rframe.clear();
+  rframe_sum = 0;
+  if (++rprof_frames >= 120) {
+    rprof_frames = 0;
+    std::vector<std::pair<std::string, double>> rows(racc.begin(), racc.end());
+    std::sort(rows.begin(), rows.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::cout << "[RPROF] render top7:";
+    for (size_t i = 0; i < rows.size() && i < 7; ++i) {
+      std::cout << "  | " << rows[i].first << "=" << rows[i].second;
+    }
+    std::cout << " ms" << std::endl;
+    racc.clear();
   }
 }
 
@@ -352,6 +437,17 @@ uint32_t PanelManager::add_panel(PanelType type, const std::string& title, int g
     }
 
     // Notify all registered callbacks about the new panel
+    // A panel created AFTER a selection must inherit the global symbol,
+    // otherwise it keeps its random hardcoded default and "one symbol
+    // everywhere" breaks again.
+    propagate_active_symbol();
+    wire_symbol_change_callbacks(panels_[panel_id].get());
+    // Panels whose constructor builds its OWN PanelConfig (DomSurfacePanel
+    // hardcodes {title="DOM Surface"} with implicit (0,0)) dropped the
+    // factory config: the DOM panel landed over the status bar (title
+    // strip at top) and its preset cell (960,782) stayed black.
+    update_panel_config(panel_id, config);
+
     for (const auto& callback : panel_added_callbacks_) {
       if (callback) {
         callback(panel_id, type);
@@ -893,6 +989,15 @@ PanelConfig PanelManager::create_panel_config(PanelType type, const std::string&
   }
 
   config.visible = true;
+  {
+    static int geo = 0;
+    if (geo++ < 14) {
+      std::cout << "[GEO] '" << config.title << "' pos=(" << config.position.x << ","
+                << config.position.y << ") size=(" << config.size.x << ","
+                << config.size.y << ") grid=" << grid_layout_.columns << "x"
+                << grid_layout_.rows << "\n";
+    }
+  }
   return config;
 }
 
@@ -1206,11 +1311,23 @@ void PanelManager::deserialize_layout(const std::string& layout_json) {
 }
 
 void PanelManager::set_active_symbol(uint32_t symbol_id, const std::string& symbol_name) {
+  if (symbol_id == active_symbol_id_ && symbol_name == active_symbol_name_) {
+    return;  // idempotent — fan-out callbacks (chart input, orderbook combo)
+             // re-enter through this path and must not loop
+  }
+  std::cout << "[SETACTIVE] -> " << symbol_name << " (id=" << symbol_id << ")\n";
   // Track active symbol for new panels
   active_symbol_id_ = symbol_id;
   active_symbol_name_ = symbol_name;
+  propagate_active_symbol();
+}
 
-  // Propagate symbol to all relevant panel types
+void PanelManager::propagate_active_symbol() {
+  if (active_symbol_id_ == 0) return;
+  // Local aliases: the switch body below speaks in symbol_id/symbol_name.
+  const uint32_t symbol_id = active_symbol_id_;
+  const std::string& symbol_name = active_symbol_name_;
+  // Propagate the stored global symbol to all relevant panel types
   for (auto& [id, panel] : panels_) {
     switch (panel->get_config().type) {
       case PanelType::ORDERBOOK: {
@@ -1221,7 +1338,8 @@ void PanelManager::set_active_symbol(uint32_t symbol_id, const std::string& symb
       }
       case PanelType::CHART: {
         if (auto* chart = dynamic_cast<ChartPanel*>(panel.get())) {
-          chart->set_symbol(symbol_name, bridge_->getExchangeName(symbol_id));
+          chart->set_symbol(symbol_name, bridge_->getExchangeName(symbol_id),
+                            /*notify=*/false);
         }
         break;
       }
@@ -1267,6 +1385,12 @@ void PanelManager::set_active_symbol(uint32_t symbol_id, const std::string& symb
         break;
       }
       case PanelType::HEATMAP: {
+        if (auto* dom = dynamic_cast<DomSurfacePanel*>(panel.get())) {
+          dom->setSymbol(symbol_id);
+        }
+        break;
+      }
+      case PanelType::DOM_SURFACE: {
         if (auto* dom = dynamic_cast<DomSurfacePanel*>(panel.get())) {
           dom->setSymbol(symbol_id);
         }
@@ -1322,6 +1446,22 @@ void PanelManager::set_active_symbol(uint32_t symbol_id, const std::string& symb
   }
 }
 
+void PanelManager::wire_symbol_change_callbacks(PanelBase* panel) {
+  if (auto* chart = dynamic_cast<ChartPanel*>(panel)) {
+    chart->set_symbol_change_callback(
+        [this](uint32_t id, const std::string& name) { set_active_symbol(id, name); });
+  } else if (auto* ob = dynamic_cast<OrderbookPanel*>(panel)) {
+    ob->set_symbol_change_callback(
+        [this](uint32_t id, const std::string& name) { set_active_symbol(id, name); });
+  } else if (auto* fp = dynamic_cast<FootprintPanel*>(panel)) {
+    // The footprint's cluster canvas is fed from the processor's trade
+    // window — without this pointer the panel never built any cells.
+    fp->set_processor(processor_);
+  } else if (auto* tpo = dynamic_cast<TpoPanel*>(panel)) {
+    tpo->set_processor(processor_);
+  }
+}
+
 size_t PanelManager::get_panel_count() const { return panels_.size(); }
 
 void PanelManager::save_all_panel_configs(const std::string& config_file) const {
@@ -1342,13 +1482,86 @@ void PanelManager::load_all_panel_configs(const std::string& config_file) {
   }
 }
 
+void PanelManager::queue_layout_preset(LayoutPreset preset) {
+  pending_preset_ = static_cast<int>(preset);
+}
+
+void PanelManager::resolve_startup_symbol() {
+  // Frame-polled: wait for the live feed, pick the canonical BTC market
+  // and push it to every panel ([SYM] log — previously a blocking main
+  // sleep loop that ALSO ran before DisplaySize existed).
+  if (startup_symbol_done_ || !bridge_) return;
+  if (++startup_symbol_attempts_ > 600) {  // ~10 s at 60 fps
+    startup_symbol_done_ = true;
+    std::cout << "[SYM] no live BTC within window — keeping panel defaults"
+              << std::endl;
+    return;
+  }
+  uint32_t sym = 0, fallback = 0;
+  std::string sym_name, fallback_name;
+  // Prefer the EXCHANGE-PRIORITY BTCUSDT: three exchanges stream it
+  // (binance 4179764808, bybit 1455297074, bitget 864635639) — first-in-
+  // feed picked bybit arbitrarily; unify the whole desk on Binance.
+  int best_prio = 0;
+  auto prio = [](const std::string& raw) -> int {
+    std::string e;
+    for (char c : raw) {
+      e += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (e == "binance") return 4;
+    if (e == "okx" || e == "bybit" || e == "bitget" ||
+        e == "gateio" || e == "gate" || e == "gate.io") return 3;
+    if (e == "htx" || e == "huobi" || e == "mexc" ||
+        e == "kucoin" || e == "whitebit") return 2;
+    return 1;
+  };
+  for (uint32_t id : bridge_->getActiveSymbols()) {
+    std::string n = bridge_->getSymbolName(id);
+    if (n == "BTCUSDT") {
+      int p = 1;
+      if (auto info = SymbolRegistry::instance().get_symbol_info(id)) {
+        p = prio(info->exchange);
+      }
+      if (p > best_prio) {
+        best_prio = p;
+        sym = id;
+        sym_name = n;
+      }
+    }
+    if (fallback == 0 && n.rfind("BTC", 0) == 0 &&
+        n.find("USDT") != std::string::npos) {
+      fallback = id;
+      fallback_name = n;
+    }
+  }
+  if (sym == 0 && fallback != 0 && startup_symbol_attempts_ > 300) {
+    sym = fallback;
+    sym_name = fallback_name;
+  }
+  if (sym == 0) return;
+  startup_symbol_done_ = true;
+  set_active_symbol(sym, sym_name);
+  std::cout << "[SYM] global default -> " << sym_name << " (id=" << sym
+            << ") pushed to all panels" << std::endl;
+}
+
 void PanelManager::apply_layout_preset(LayoutPreset preset) {
   // CRITICAL: Clear all existing panels first to prevent duplication
   clear_panels();
 
+  // Grid extent must MATCH the preset geometry: presets are authored on a
+  // 4×4 grid, while GridLayout defaults to 3×2 — under that mismatch
+  // column x3 (Volume Profile, Status bar) rendered off-screen and the
+  // leftover row was a dead black band under the panels.
+  grid_layout_.columns = 4;
+  grid_layout_.rows = 4;
+
   // Apply the specific layout based on the preset
   switch (preset) {
     case LayoutPreset::DEFAULT:
+      // Default preset is authored on3×3.
+      grid_layout_.columns = 3;
+      grid_layout_.rows = 3;
       // Add default panels for the default layout
       add_panel(PanelType::CHART, "Chart", 0, 0, 2, 3);
       add_panel(PanelType::ORDERBOOK, "Orderbook", 2, 0, 1, 2);
@@ -1356,15 +1569,22 @@ void PanelManager::apply_layout_preset(LayoutPreset preset) {
       break;
       
     case LayoutPreset::MODERN_TRADING:
-      // Modern trading layout with multiple panels
+      // Quant-core layout: the orderflow stack gets the prime real estate
+      // (was: chart+book+accounting only — footprint/VP/TPO/DOM invisible =
+      // "useless panels, nothing works proper").
       add_panel(PanelType::CHART, "Price Chart", 0, 0, 2, 2);
-      add_panel(PanelType::ORDERBOOK, "Order Book", 2, 0, 1, 2);
+      add_panel(PanelType::FOOTPRINT_CHART, "Footprint", 2, 0, 1, 2);
+      add_panel(PanelType::VOLUME_PROFILE, "Volume Profile", 3, 0, 1, 2);
       add_panel(PanelType::WATCHLIST, "Watchlist", 0, 2, 1, 1);
       add_panel(PanelType::TIME_AND_SALES, "Time & Sales", 1, 2, 1, 1);
-      add_panel(PanelType::TRADING_ORDERS, "Orders", 2, 2, 1, 1);
-      add_panel(PanelType::TRADING_POSITIONS, "Positions", 0, 3, 1, 1);
-      add_panel(PanelType::RISK_METRICS, "Risk", 1, 3, 1, 1);
-      add_panel(PanelType::STATUS_BAR, "Status", 2, 3, 1, 1);
+      add_panel(PanelType::ORDERBOOK, "Order Book", 2, 2, 1, 1);
+      add_panel(PanelType::TPO_PROFILE, "TPO", 3, 2, 1, 1);
+      add_panel(PanelType::TRADING_ORDERS, "Orders", 0, 3, 1, 1);
+      add_panel(PanelType::TRADING_POSITIONS, "Positions", 1, 3, 1, 1);
+      // Width 2: the status bar moved to (0,0)/top, so cell (3,3) would be
+      // a dead black band — the DOM ladder uses the space instead.
+      add_panel(PanelType::DOM_SURFACE, "DOM Depth", 2, 3, 2, 1);
+      add_panel(PanelType::STATUS_BAR, "Status", 3, 3, 1, 1);
       break;
       
     case LayoutPreset::DASHBOARD_ONLY:

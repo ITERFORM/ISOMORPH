@@ -11,6 +11,8 @@
 
 namespace BTQuant {
 namespace RenderEngine {
+static uint64_t g_enq_ob_total = 0;
+static uint64_t g_enq_tr_total = 0;
 
 MarketDataProcessor::MarketDataProcessor()
     : vwap_window_size_(100),
@@ -41,6 +43,11 @@ MarketDataProcessor::MarketDataProcessor()
   for (size_t i = 0; i < std::thread::hardware_concurrency(); ++i) {
     workers_.emplace_back(&MarketDataProcessor::processQueueLoop, this);
   }
+  // Lane flood guards (measured: the SHM first-sync trade catch-up bursts
+  // ~950k items ≈ 107 MB; workers drain ~5.5k/s → 165s of head-of-line
+  // blocking without a bound).
+  update_queue_.max_depth = 100000;    // trade lane
+  orderbook_queue_.max_depth = 50000;  // book lane (snapshots supersede)
 
   std::cout << "[MarketDataProcessor] Initialized with " << NUM_SHARDS << " shards, "
             << MAX_SYMBOLS << " arena trade rings ("
@@ -48,7 +55,23 @@ MarketDataProcessor::MarketDataProcessor()
             << " bytes) and " << workers_.size() << " worker threads" << std::endl;
 }
 
+void MarketDataProcessor::stop() {
+  if (running_.exchange(false)) {
+    // Workers poll with a 100 µs backoff and re-check running_ before
+    // every process; joining here lets an in-flight callback complete
+    // while its panels are still alive (stop runs before UI teardown).
+    for (auto& worker : workers_) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+    workers_.clear();
+    std::cout << "[MarketDataProcessor] Workers stopped" << std::endl;
+  }
+}
+
 MarketDataProcessor::~MarketDataProcessor() {
+  stop();
   running_ = false;
   update_queue_.enqueue(MarketDataUpdate{});  // Wake up workers
 
@@ -63,17 +86,20 @@ MarketDataProcessor::~MarketDataProcessor() {
 }
 
 void MarketDataProcessor::processTradeUpdate(const MarketDataUpdate& update) {
+  ++g_enq_tr_total;
   update_queue_.enqueue(update);
 }
 
 void MarketDataProcessor::processTradeUpdates(const std::vector<MarketDataUpdate>& updates) {
   for (const auto& update : updates) {
+    ++g_enq_tr_total;
     update_queue_.enqueue(update);
   }
 }
 
 void MarketDataProcessor::processOrderbookUpdate(const MarketDataUpdate& update) {
-  update_queue_.enqueue(update);
+  ++g_enq_ob_total;
+  orderbook_queue_.enqueue(update);
 }
 
 SymbolAnalytics MarketDataProcessor::getSymbolAnalytics(uint32_t symbol_id) const {
@@ -769,7 +795,7 @@ void MarketDataProcessor::processQueueLoop() {
   MarketDataUpdate update;
 
   while (running_) {
-    if (update_queue_.try_dequeue(update)) {
+    if (orderbook_queue_.try_dequeue(update) || update_queue_.try_dequeue(update)) {
       if (!running_) break;
 
       auto start_time = std::chrono::high_resolution_clock::now();
@@ -784,7 +810,6 @@ void MarketDataProcessor::processQueueLoop() {
       performance_metrics_.processing_latency_us.store(latency.count());
       performance_metrics_.avg_latency_ms.store(
           (performance_metrics_.avg_latency_ms.load() + latency.count() / 1000.0) / 2.0);
-
       if (update.type == MarketDataType::TRADE) {
         performance_metrics_.total_trades_processed.fetch_add(1);
         trade_count_delta_.fetch_add(1);
@@ -798,16 +823,30 @@ void MarketDataProcessor::processQueueLoop() {
                         std::chrono::high_resolution_clock::now().time_since_epoch())
                         .count();
 
-      if (now_us - last_performance_update_us_ > 1000000) {  // Every second
+      // CAS-claim: exactly one worker prints per window, otherwise two
+      // threads interleave their [DRAIN] streams into garbled lines.
+      uint64_t prev_us = last_performance_update_us_.load(std::memory_order_relaxed);
+      if (now_us - prev_us > 1000000 && last_performance_update_us_.compare_exchange_strong(
+                                             prev_us, now_us, std::memory_order_relaxed)) {
         double trades_per_sec = trade_count_delta_.exchange(0) * 1.0;
         double books_per_sec = book_count_delta_.exchange(0) * 1.0;
+        std::cout << "[DRAIN] tr="
+                  << performance_metrics_.total_trades_processed.load()
+                  << " ob="
+                  << performance_metrics_.total_orderbooks_processed.load()
+                  << " dtr=" << trades_per_sec << " dob=" << books_per_sec
+                  << " pushTR=" << g_enq_tr_total
+                  << " pushOB=" << g_enq_ob_total
+                  << " obLane=" << orderbook_queue_.size_approx()
+                  << " trLane=" << update_queue_.size_approx()
+                  << " dropTR=" << update_queue_.dropped_count()
+                  << " dropOB=" << orderbook_queue_.dropped_count()
+                  << std::endl;
 
         performance_metrics_.trades_per_second.store(trades_per_sec);
         performance_metrics_.orderbooks_per_second.store(books_per_sec);
         performance_metrics_.last_update_time.store(
             std::chrono::high_resolution_clock::now().time_since_epoch().count());
-
-        last_performance_update_us_ = now_us;
       }
     } else {
       // Sleep briefly if no work
@@ -879,6 +918,28 @@ void MarketDataProcessor::processUpdate(const MarketDataUpdate& update) {
       symbol_data.recent_orderbooks.erase(symbol_data.recent_orderbooks.begin());
     }
     symbol_data.recent_orderbooks.push_back(orderbook);
+    // Splitter probe: do OB-updates for the global Binance id carry
+    // levels, and what does consolidated end up as? (Ring delivers valid
+    // [OB-SHAPE] levels, yet the push gate sees cons=0.)
+    {
+      static uint64_t ob_tot = 0, ob_lvl = 0;
+      static int64_t ob_last_ms = 0;
+      if (update.symbol_id == 4179764808u) {
+        ++ob_tot;
+        if (!update.bids.empty()) ++ob_lvl;
+      }
+      const int64_t now_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
+      if (now_ms - ob_last_ms > 2000) {
+        ob_last_ms = now_ms;
+        std::cout << "[PROC-OB] binance4179 updates=" << ob_tot
+                  << " with_levels=" << ob_lvl
+                  << " cons(this_symbol)=" << symbol_data.consolidated_bids.size()
+                  << "\n";
+      }
+    }
   }
 
   // Invalidate cache for this symbol and all timeframes when new data arrives

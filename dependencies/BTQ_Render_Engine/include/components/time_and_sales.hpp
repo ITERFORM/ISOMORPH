@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <fstream>
+#include <chrono>
 
 #include "../hotspine_data_bridge.hpp"
 #include "../market_data_processor.hpp"
@@ -101,6 +102,10 @@ class TimeAndSalesPanel : public PanelBase {
   // Trade pace history for different time windows
   std::vector<TradePaceData> trade_pace_1min_history_;
   std::vector<TradePaceData> trade_pace_5min_history_;
+  // Pace sampling cadence gate: pushed once per SECOND (was every frame →
+  // the50-point display window covered <1s of a60s-window metric → a
+  // structurally flat line, the "axis sliver" look).
+  std::chrono::steady_clock::time_point pace_last_sample_{};
   std::vector<TradePaceData> trade_pace_15min_history_;
 
   // Subscription ID for market data updates

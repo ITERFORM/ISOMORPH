@@ -10,6 +10,8 @@
 #include <sstream>
 #include <thread>
 
+#include "../../include/symbol_registry.hpp"
+
 #include "../../include/analytics/cluster_engine.hpp"
 #include "../../include/data/VolumeDataTypes.h"
 #include "analytics/cluster_engine.hpp"
@@ -156,7 +158,11 @@ void FootprintPanel::update(float /*dt*/) {
   tsc_update_start_ = __rdtsc();
 #endif
 
-  if (!cluster_engine_) {
+  // Build and feed the cluster engine for the CURRENT symbol. The old code
+  // returned early forever: nobody ever called set_cluster_engine(), so
+  // cells_ stayed empty ("footprint draws nothing"). Feeding happens HERE
+  // (update thread) — single writer, no cross-thread vector races.
+  if (!processor_ || symbol_id_ == 0) {
 #if defined(__x86_64__) || defined(__i386__)
     if (tsc_freq_mhz_ > 0.0) {
       tsc_update_end_ = __rdtsc();
@@ -168,7 +174,58 @@ void FootprintPanel::update(float /*dt*/) {
     return;
   }
 
+  auto analytics = processor_->getSymbolAnalytics(symbol_id_);
+  if (!engine_owned_ || engine_symbol_id_ != symbol_id_) {
+    double tick = 0.0;
+    if (auto info = SymbolRegistry::instance().get_symbol_info(symbol_id_)) {
+      tick = info->tick_size;
+    }
+    const double price = analytics.recent_trades.empty()
+                             ? 0.0
+                             : analytics.recent_trades.back().price;
+    if (tick <= 0.0) {  // registry without tick: price-magnitude heuristic
+      tick = price >= 10000.0 ? 0.1 : price >= 100.0 ? 0.01
+                              : price >= 1.0 ? 0.001 : 0.0001;
+    }
+    engine_owned_ = std::make_unique<Analytics::ClusterEngine>(tick);
+    engine_symbol_id_ = symbol_id_;
+    last_fed_ts_ = 0;
+    set_cluster_engine(engine_owned_.get());
+  }
+  for (const auto& t : analytics.recent_trades) {
+    if (static_cast<int64_t>(t.timestamp) <= last_fed_ts_) continue;
+    MarketData::Trade mt{};
+    mt.timestamp_us = static_cast<int64_t>(t.timestamp);
+    mt.price = t.price;
+    mt.quantity = t.size;
+    mt.side = t.is_buy ? "buy" : "sell";
+    mt.is_buyer_maker = !t.is_buy;  // buy aggressor ⇒ maker was the seller
+    // Two canvases, two entries: process_trade() fills the VolumeNode
+    // canvas (TPO/POC consumers) — the footprint READS cluster_canvas_,
+    // which only processTradeWithTimeAggregation() → processTrade()
+    // fills. Feeding only process_trade() left rows=0 forever.
+    engine_owned_->process_trade(mt);
+    engine_owned_->processTradeWithTimeAggregation(
+        mt, time_aggregation_type_, volume_based_n_contracts_,
+        tick_based_n_ticks_);
+    last_fed_ts_ = static_cast<int64_t>(t.timestamp);
+  }
+
   const auto& canvas = cluster_engine_->getClusterCanvas();
+  {
+    static int fp_probe = 0;
+    if (fp_probe++ < 3) {
+      size_t filled = 0;
+      for (const auto& row : canvas)
+        for (const auto& b : row)
+          if (b.total_volume > 0.0) ++filled;
+      std::cout << "[FOOTPRINT] rows=" << canvas.size() << " filled=" << filled
+                << " sym=" << symbol_id_ << " proc=" << (processor_ ? 1 : 0)
+                << " dirty=" << data_dirty_.load()
+                << " win=" << analytics.recent_trades.size()
+                << " fed_ts=" << last_fed_ts_ << "\n";
+    }
+  }
   if (canvas.empty()) return;
   if (!data_dirty_.exchange(false, std::memory_order_acq_rel)) return;
 
@@ -801,6 +858,9 @@ void FootprintPanel::render() {
 
   begin_panel_window();
 
+  // Controls live behind a collapsed header: the CHART is the panel, not
+  // a wall of settings (was: ~10 rows of toggles above a tiny plot).
+  if (ImGui::CollapsingHeader("Footprint Display Settings")) {
   // Show some basic controls
   ImGui::Checkbox("Show Volume Labels", &show_volume_labels_);
   ImGui::Checkbox("Show Delta Indicator", &show_delta_indicator_);
@@ -876,9 +936,50 @@ void FootprintPanel::render() {
   // Zoom sensitivity control
   ImGui::SliderFloat("Zoom Sensitivity", &zoom_sensitivity_, 0.1f, 3.0f);
 
+  }
+
   // Main footprint chart area using ImPlot
+  // Crosshair y is mapped INSIDE the plot: PlotToPixels outside a plot
+  // dereferences a null current-plot (SEGV, core 13:01:35) — the value is
+  // captured here while BeginPlot is active and drawn after EndPlot so the
+  // hline stays on top of the plot content.
+  float ch_hline_y = -1.0f;
   if (ImPlot::BeginPlot("##FootprintChart", ImVec2(-1, -1))) {
     ImPlot::SetupAxes("Time", "Price", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+
+    // Cells plot at (time_bucket, price). Without explicit limits the
+    // default 0..1 range pushed every cell outside the viewport — the
+    // panel showed an empty grid even with hundreds of filled cells.
+    // This ImPlot only honors ImPlotCond_Once when !plot.Initialized —
+    // a call after BeginPlot is silently ignored (probe showed
+    // want=(…59580..59727) have=(0..1)). Force ONCE with Always, then
+    // leave the axis alone so user zoom/pan sticks.
+    if (!cells_.empty() && !fp_limits_set_) {
+      double x_min = 1e18, x_max = -1e18, y_min = 1e18, y_max = -1e18;
+      for (const auto& c : cells_) {
+        x_min = std::min(x_min, c.x);
+        x_max = std::max(x_max, c.x);
+        y_min = std::min(y_min, c.y);
+        y_max = std::max(y_max, c.y);
+      }
+      const double y_pad = std::max(0.0001, (y_max - y_min) * 0.05);
+      ImPlot::SetupAxisLimits(ImAxis_X1, x_min - 1.0, x_max + 1.0,
+                              ImPlotCond_Always);
+      ImPlot::SetupAxisLimits(ImAxis_Y1, y_min - y_pad, y_max + y_pad,
+                              ImPlotCond_Always);
+      fp_limits_set_ = true;
+      {
+        static int fl = 0;
+        if (fl++ < 4) {
+          ImPlotRect r = ImPlot::GetPlotLimits();
+          std::cout << "[FPLIMS] cells=" << cells_.size() << " want=("
+                    << (x_min - 1.0) << ".." << (x_max + 1.0) << ")x("
+                    << (y_min - y_pad) << ".." << (y_max + y_pad) << ") have=("
+                    << r.X.Min << ".." << r.X.Max << ")x(" << r.Y.Min << ".."
+                    << r.Y.Max << ")\n";
+        }
+      }
+    }
     
     // Get the plot dimensions for zoom calculation
     float plot_width = ImPlot::GetPlotSize().x;
@@ -915,11 +1016,26 @@ void FootprintPanel::render() {
     std::vector<std::tuple<int64_t, int, double, double, double, std::string>> exhaustion_moves_raw;
     
     if (cluster_engine_) {
-        diagonal_imbalances_raw = cluster_engine_->detect_diagonal_imbalances(imbalance_threshold_);
-        stacked_imbalances_raw = cluster_engine_->detect_stacked_imbalances(imbalance_threshold_);
-        if (show_exhaustion_) {
-            exhaustion_moves_raw = cluster_engine_->detect_exhaustion_moves(exhaustion_threshold_);
+        // ≤2 Hz: detection is O(trades) and measured 0.71 ms/frame when run
+        // EVERY frame ([FPSEC]) while the detected state changes on a
+        // human-perceptible timescale only.
+        static std::vector<std::tuple<int64_t, int, double, double, double>> cd, cs;
+        static std::vector<std::tuple<int64_t, int, double, double, double, std::string>> ce;
+        static auto last_cluster = std::chrono::steady_clock::time_point{};
+        const auto nowc = std::chrono::steady_clock::now();
+        if (nowc - last_cluster >= std::chrono::milliseconds(500)) {
+            last_cluster = nowc;
+            cd = cluster_engine_->detect_diagonal_imbalances(imbalance_threshold_);
+            cs = cluster_engine_->detect_stacked_imbalances(imbalance_threshold_);
+            if (show_exhaustion_) {
+                ce = cluster_engine_->detect_exhaustion_moves(exhaustion_threshold_);
+            } else {
+                ce.clear();
+            }
         }
+        diagonal_imbalances_raw = cd;
+        stacked_imbalances_raw = cs;
+        exhaustion_moves_raw = ce;
     }
     
     // Convert raw detection results to visual indicators
@@ -993,20 +1109,23 @@ void FootprintPanel::render() {
         }
     }
 
+    if (BTQuant::crosshair_active_for(symbol_id_)) {
+      double ch_price = BTQuant::load_crosshair_price(symbol_id_);
+      if (ch_price > 0.0) {
+        ch_hline_y = ImPlot::PlotToPixels(0.0, ch_price).y;
+      }
+    }
     ImPlot::EndPlot();
   }
 
   // ---- Phase 7.1 crosshair reader: dashed hline at the shared price ----
-  if (BTQuant::crosshair_active_for(symbol_id_)) {
-    double ch_price = BTQuant::load_crosshair_price(symbol_id_);
-    if (ch_price > 0.0) {
-      ImVec2 panel_min = ImGui::GetWindowPos();
-      ImVec2 panel_max = { panel_min.x + ImGui::GetWindowWidth(),
-                           panel_min.y + ImGui::GetWindowHeight() };
-      float y = ImPlot::PlotToPixels(0.0, ch_price).y;
-      BTQuant::render_dashed_hline(ImGui::GetWindowDrawList(),
-                                   panel_min.x + 30.0f, panel_max.x - 10.0f, y);
-    }
+  if (ch_hline_y >= 0.0f) {
+    ImVec2 panel_min = ImGui::GetWindowPos();
+    ImVec2 panel_max = { panel_min.x + ImGui::GetWindowWidth(),
+                         panel_min.y + ImGui::GetWindowHeight() };
+    BTQuant::render_dashed_hline(ImGui::GetWindowDrawList(),
+                                 panel_min.x + 30.0f, panel_max.x - 10.0f,
+                                 ch_hline_y);
   }
 
   end_panel_window();

@@ -251,7 +251,7 @@ void ChartPanel::initialize() {
   sync_active_indicators_with_config();
 
   // Initialize multi-timeframe indicators
-  auto charts = chart_manager_->get_charts();
+  const auto& charts = chart_manager_->get_charts();
   auto it = charts.find(chart_id_);
   if (it != charts.end()) {
     update_multi_timeframe_indicators(it->second);
@@ -263,7 +263,7 @@ void ChartPanel::update(float dt) {
   (void)dt;
 
   // Get chart instance to check for new data
-  auto charts = chart_manager_->get_charts();
+  const auto& charts = chart_manager_->get_charts();
   auto it = charts.find(chart_id_);
   if (it == charts.end()) {
     return;  // Chart not found, nothing to update
@@ -303,11 +303,11 @@ void ChartPanel::update(float dt) {
 
     // Pre-calculate all enabled indicators with new data
     calculate_all_indicators(chart);
-  }
 
-  // Update multi-timeframe indicators when new data arrives
-  // This ensures that multi-timeframe indicators remain synchronized with the chart data
-  update_multi_timeframe_indicators(chart);
+    // Multi-TF indicators ONLY on new data (was unconditional → source
+    // timeframe candle fetches + SMA recompute every single frame).
+    update_multi_timeframe_indicators(chart);
+  }
 
   // Update liquidity data periodically (every frame for real-time updates)
   if (show_liquidity_bars_) {
@@ -346,7 +346,7 @@ void ChartPanel::render() {
   }
 
   // Get chart instance
-  auto charts = chart_manager_->get_charts();
+  const auto& charts = chart_manager_->get_charts();
   auto it = charts.find(chart_id_);
   if (it == charts.end()) {
     ImGui::Text("Chart not found");
@@ -404,6 +404,8 @@ void ChartPanel::render() {
     // Render indicator selector
     if (ImGui::CollapsingHeader("Indicators")) {
       render_indicator_selector();
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Active Overlay")) show_indicator_overlay_ = true;
     }
 
     // Render drawing tools controls
@@ -446,7 +448,9 @@ void ChartPanel::render() {
   }
 
   // Render the indicator overlay panel
-  render_indicator_overlay_panel();
+  if (show_indicator_overlay_) {
+    render_indicator_overlay_panel();
+  }
 
   // Render the historical time & sales popup if needed
   if (historical_time_sales_panel_ && show_trades_popup_) {
@@ -469,7 +473,8 @@ void ChartPanel::render() {
 #endif
 }
 
-void ChartPanel::set_symbol(const std::string& symbol, const std::string& exchange) {
+void ChartPanel::set_symbol(const std::string& symbol, const std::string& exchange,
+                            bool notify) {
   symbol_ = symbol;
   exchange_ = exchange;
   config_.title = symbol_ + " Chart [" + timeframe_to_string(timeframe_) + "]";
@@ -483,6 +488,16 @@ void ChartPanel::set_symbol(const std::string& symbol, const std::string& exchan
     auto symbol_id_opt = chart_manager_->getSymbolId(symbol_);
     if (symbol_id_opt) {
       historical_time_sales_panel_->set_symbol(*symbol_id_opt, symbol_);
+    }
+  }
+  if (notify && on_symbol_change_) {
+    if (auto symbol_id_opt = chart_manager_->getSymbolId(symbol_)) {
+      // Canonical ACTIVE name: the fan-out must speak the same string
+      // every other panel receives (registry names differ per exchange).
+      std::string canonical = symbol_;
+      std::string active_name = bridge_->getSymbolName(*symbol_id_opt);
+      if (!active_name.empty()) canonical = active_name;
+      on_symbol_change_(*symbol_id_opt, canonical);
     }
   }
 }
@@ -499,7 +514,7 @@ void ChartPanel::set_timeframe(RenderEngine::TimeFrame timeframe) {
 
   // Update multi-timeframe indicators when timeframe changes
   // This ensures that the multi-timeframe indicators are recalculated to align with the new chart timeframe
-  auto charts = chart_manager_->get_charts();
+  const auto& charts = chart_manager_->get_charts();
   auto it = charts.find(chart_id_);
   if (it != charts.end()) {
     update_multi_timeframe_indicators(it->second);
@@ -559,7 +574,7 @@ void ChartPanel::reset_view() {
   follow_latest_ = false;
 
   // Reset view limits to show the full range of data
-  auto charts = chart_manager_->get_charts();
+  const auto& charts = chart_manager_->get_charts();
   auto it = charts.find(chart_id_);
   if (it != charts.end()) {
     const ChartInstance& chart = it->second;
@@ -585,7 +600,7 @@ void ChartPanel::export_data() {
             << " with timeframe: " << timeframe_to_string(timeframe_) << std::endl;
 
   // Get chart data to export
-  auto charts = chart_manager_->get_charts();
+  const auto& charts = chart_manager_->get_charts();
   auto it = charts.find(chart_id_);
   if (it != charts.end()) {
     const ChartInstance& chart = it->second;
@@ -610,9 +625,15 @@ void ChartPanel::render_chart_controls() {
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4, 4));
 
   // Symbol input
-  static char symbol_input[32] = "BTC-USDT";
-  std::strncpy(symbol_input, symbol_.c_str(), sizeof(symbol_input) - 1);
-  if (ImGui::InputText("Symbol", symbol_input, sizeof(symbol_input))) {
+  static char symbol_input[32] = "";
+  static std::string last_synced_symbol;
+  if (symbol_ != last_synced_symbol) {  // sync only on EXTERNAL change
+    std::strncpy(symbol_input, symbol_.c_str(), sizeof(symbol_input) - 1);
+    symbol_input[sizeof(symbol_input) - 1] = '\0';
+    last_synced_symbol = symbol_;
+  }
+  if (ImGui::InputText("Symbol", symbol_input, sizeof(symbol_input),
+                       ImGuiInputTextFlags_EnterReturnsTrue)) {
     set_symbol(symbol_input, exchange_);
   }
   ImGui::SameLine();
@@ -1239,7 +1260,8 @@ void ChartPanel::update_indicator_config_from_active() {
     } else if (indicator.name == "Fibonacci") {
       indicator_config_.show_fibonacci = true;
     } else if (indicator.name == "Volume Profile") {
-      indicator_config_.show_volume_profile = true;
+      // NOT force-enabled on restore: the candle mini-bars are toolbar
+      // opt-in now (restored settings kept re-enabling the noise).
     } else if (indicator.name == "Crosshair Info") {
       indicator_config_.show_crosshair_info = true;
     }
@@ -1482,7 +1504,8 @@ void ChartPanel::render_indicator_overlay_panel() {
   // Create a window for the indicator overlay panel
   const char* overlay_title = "Active Indicators";
   ImGui::SetNextWindowSize(ImVec2(600, 500), ImGuiCond_FirstUseEver);
-  ImGui::Begin(overlay_title, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
+  ImGui::Begin(overlay_title, &show_indicator_overlay_,
+               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
 
   // Add a button to add new indicators
   if (ImGui::Button("Add Indicator")) {
@@ -2478,18 +2501,27 @@ void ChartPanel::render_crosshair_info(const ChartInstance& chart, double mouse_
 
   // Render crosshair info overlay
   ImGui::SetNextWindowPos(ImVec2(ImGui::GetMousePos().x + 20, ImGui::GetMousePos().y + 20));
-  ImGui::SetNextWindowSize(ImVec2(200, 150));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.055f, 0.067f, 0.090f, 0.97f));
+  ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.9f, 0.4f, 0.35f));
   ImGui::Begin("Crosshair Info", nullptr,
                ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                    ImGuiWindowFlags_AlwaysAutoResize);
 
-  ImGui::TextColored(ImVec4(1, 1, 0, 1), "Candle Info:");
+  ImGui::TextColored(ImVec4(0.0f, 0.9f, 0.4f, 1.0f), "OHLCV");
   ImGui::Separator();
-  ImGui::Text("Open:  %.2f", open);
-  ImGui::Text("High:  %.2f", high);
-  ImGui::Text("Low:   %.2f", low);
-  ImGui::Text("Close: %.2f", close);
-  ImGui::Text("Volume: %.2f", volume);
+  const auto hud_row = [](const char* label, double v) {
+    ImGui::TextColored(ImVec4(0.50f, 0.54f, 0.60f, 1.0f), "%s", label);
+    ImGui::SameLine(84);
+    ImGui::Text("%.2f", v);
+  };
+  hud_row("Open", open);
+  hud_row("High", high);
+  hud_row("Low", low);
+  hud_row("Close", close);
+  hud_row("Volume", volume);
 
   // Calculate change
   if (closest_idx > 0) {
@@ -2498,11 +2530,14 @@ void ChartPanel::render_crosshair_info(const ChartInstance& chart, double mouse_
     double change_pct = (change / prev_close) * 100.0;
 
     ImGui::Separator();
-    ImGui::TextColored(change >= 0 ? ImVec4(0, 1, 0, 1) : ImVec4(1, 0, 0, 1),
+    ImGui::TextColored(change >= 0 ? ImVec4(0.0f, 0.9f, 0.4f, 1.0f)
+                                   : ImVec4(0.9f, 0.1f, 0.15f, 1.0f),
                        "Change: %.2f (%.2f%%)", change, change_pct);
   }
 
   ImGui::End();
+  ImGui::PopStyleColor(2);
+  ImGui::PopStyleVar(3);
 }
 
 void ChartPanel::render_instrument_chart(const ChartInstance& chart) {
@@ -2753,6 +2788,97 @@ void ChartPanel::render_instrument_chart(const ChartInstance& chart) {
     const float MIN_BODY_WIDTH_PX = 3.0f;
     const float MIN_BODY_HEIGHT_PX = 1.0f;
 
+    // --- coinwise: liquidity heatmap bands (resting depth history) ---
+    if (!chart.heat.empty() && chart.heat_bucket > 0.0f) {
+      size_t heatmap_drawn = 0;
+      for (const auto& hp : chart.heat) {
+        if (hp.candle < render_start_idx || hp.candle >= render_end_idx) {
+          continue;
+        }
+        if (++heatmap_drawn > 2500) break;  // frame-time cap (9000 rects = ms-scale)
+        const double t = std::clamp(
+            static_cast<double>(hp.size) /
+                static_cast<double>(std::max(chart.heat_max, 1e-12f)),
+            0.0, 1.0);
+        if (t < 0.10) continue;  // keep only meaningful liquidity (noise gate)
+        // ramp: deep blue → purple → orange → yellow (book-map style)
+        float r, g, b;
+        if (t < 0.35) {
+          const double u = t / 0.35;
+          r = static_cast<float>(0.05 + 0.45 * u);
+          g = static_cast<float>(0.10 + 0.05 * u);
+          b = static_cast<float>(0.45 + 0.35 * u);
+        } else if (t < 0.7) {
+          const double u = (t - 0.35) / 0.35;
+          r = static_cast<float>(0.50 + 0.50 * u);
+          g = static_cast<float>(0.15 + 0.25 * u);
+          b = static_cast<float>(0.80 - 0.60 * u);
+        } else {
+          const double u = (t - 0.7) / 0.3;
+          r = 1.0f;
+          g = static_cast<float>(0.40 + 0.55 * u);
+          b = static_cast<float>(0.20 + 0.10 * u);
+        }
+        const float a = static_cast<float>(0.10 + 0.45 * t);
+        const ImU32 col = IM_COL32(static_cast<int>(r * 255.0f),
+                                   static_cast<int>(g * 255.0f),
+                                   static_cast<int>(b * 255.0f),
+                                   static_cast<int>(a * 255.0f));
+        const double x = chart.dates[hp.candle];
+        const ImVec2 p0 = ImPlot::PlotToPixels(
+            x - candle_half_width,
+            static_cast<double>(hp.price) + chart.heat_bucket * 0.5);
+        const ImVec2 p1 = ImPlot::PlotToPixels(
+            x + candle_half_width,
+            static_cast<double>(hp.price) - chart.heat_bucket * 0.5);
+        draw_list->AddRectFilled(p0, p1, col);
+      }
+    }
+
+    // --- coinwise: per-candle volume band behind the candles ---
+    if (!chart.volumes.empty() && render_end_idx > render_start_idx) {
+      double vol_max = 0.0;
+      for (size_t i = render_start_idx; i < render_end_idx; ++i) {
+        if (i < chart.volumes.size() &&
+            static_cast<double>(chart.volumes[i]) > vol_max) {
+          vol_max = static_cast<double>(chart.volumes[i]);
+        }
+      }
+      if (vol_max > 0.0) {
+        static int vol_probe = 0;
+        if (vol_probe++ < 4)
+          std::cout << std::format(
+              "[VOLBAND] vol_max={} volumes.size={} front={} back={} vis=[{},{})\n",
+              vol_max, chart.volumes.size(), chart.volumes.front(),
+              chart.volumes.back(), render_start_idx, render_end_idx);
+        const float plot_bottom_y = ImPlot::PlotToPixels(0.0, limits.Y.Min).y;
+        const float plot_top_y = ImPlot::PlotToPixels(0.0, limits.Y.Max).y;
+        const float band_h = (plot_bottom_y - plot_top_y) * 0.16f;
+        const auto& vcols = ThemeManager::getInstance().getColors();
+        for (size_t i = render_start_idx; i < render_end_idx; ++i) {
+          if (i >= chart.volumes.size() || i >= chart.dates.size() ||
+              chart.volumes[i] <= 0.0f || chart.dates[i] == 0) {
+            continue;
+          }
+          const bool bullish = (i < chart.closes.size() && i < chart.opens.size())
+                                   ? chart.closes[i] >= chart.opens[i]
+                                   : true;
+          const ImVec4 cv = bullish ? vcols.candle_up : vcols.candle_down;
+          const ImU32 vol_col = IM_COL32(static_cast<int>(cv.x * 255),
+                                         static_cast<int>(cv.y * 255),
+                                         static_cast<int>(cv.z * 255), 130);
+          const float h =
+              band_h * (static_cast<double>(chart.volumes[i]) / vol_max);
+          const float x0 =
+              ImPlot::PlotToPixels(chart.dates[i] - candle_half_width, 0.0).x;
+          const float x1 =
+              ImPlot::PlotToPixels(chart.dates[i] + candle_half_width, 0.0).x;
+          draw_list->AddRectFilled(ImVec2(x0, plot_bottom_y - h),
+                                   ImVec2(x1, plot_bottom_y), vol_col);
+        }
+      }
+    }
+
     // Draw ONLY visible candles
     for (size_t i = render_start_idx; i < render_end_idx; ++i) {
       double x = chart.dates[i];
@@ -2799,6 +2925,41 @@ void ChartPanel::render_instrument_chart(const ChartInstance& chart) {
 
       // Draw body (filled rectangle)
       draw_list->AddRectFilled(body_tl, body_br, color);
+    }
+
+    // --- coinwise: current-price line + right-edge badge ---
+    if (!chart.closes.empty()) {
+      const double last_price = static_cast<double>(chart.closes.back());
+      if (last_price > 0) {
+        const bool up_now = chart.closes.size() >= 2
+            ? chart.closes.back() >= chart.closes[chart.closes.size() - 2]
+            : true;
+        const auto& pcols = ThemeManager::getInstance().getColors();
+        const ImVec4 cvec = up_now ? pcols.candle_up : pcols.candle_down;
+        const ImU32 line_col = IM_COL32(static_cast<int>(cvec.x * 255),
+                                        static_cast<int>(cvec.y * 255),
+                                        static_cast<int>(cvec.z * 255), 235);
+        const ImVec2 yl = ImPlot::PlotToPixels(limits.X.Min, last_price);
+        const ImVec2 yr = ImPlot::PlotToPixels(limits.X.Max, last_price);
+        // dashed horizontal line across the visible range
+        const float dash = 8.0f;
+        for (float dx = 0.0f; dx < (yr.x - yl.x); dx += dash * 2.0f) {
+          draw_list->AddLine(ImVec2(yl.x + dx, yl.y),
+                             ImVec2(std::min(yl.x + dx + dash, yr.x), yl.y),
+                             line_col, 1.2f);
+        }
+        // price badge at the right data edge
+        char price_txt[32];
+        snprintf(price_txt, sizeof(price_txt), "%.2f", last_price);
+        const ImVec2 tsize = ImGui::CalcTextSize(price_txt);
+        const float pad_x = 6.0f, pad_y = 3.0f;
+        const ImVec2 btl(yr.x - tsize.x - pad_x * 2.0f,
+                         yl.y - tsize.y * 0.5f - pad_y);
+        const ImVec2 bbr(yr.x, yl.y + tsize.y * 0.5f + pad_y);
+        draw_list->AddRectFilled(btl, bbr, line_col, 3.0f);
+        draw_list->AddText(ImVec2(btl.x + pad_x, yl.y - tsize.y * 0.5f),
+                           IM_COL32(10, 10, 12, 255), price_txt);
+      }
     }
 
     // Render mini volume profile histograms on candles if enabled
@@ -2988,9 +3149,27 @@ void ChartPanel::render_instrument_chart(const ChartInstance& chart) {
     // Render session VWAP overlays
     render_session_vwap_overlay(chart);
 
+    // Prime the shared analytics ONCE per frame before the overlays read it.
+    if (show_cumulative_delta_overlay_ || show_delta_overlay_) {
+      if (analytics_cache_frame_ != ImGui::GetFrameCount()) {
+        analytics_cache_frame_ = ImGui::GetFrameCount();
+        if (auto sid = chart_manager_->getSymbolId(symbol_)) {
+          analytics_cache_ = processor_->getSymbolAnalytics(*sid);
+        }
+      }
+    }
+
     // Render cumulative delta overlay if enabled
     if (show_cumulative_delta_overlay_) {
-      render_cumulative_delta_overlay(chart);
+      // v2: REAL aggressor delta mapped into the bottom band (the old
+      // heuristic plotted volume-cumulative values against the PRICE
+      // axis — y≈500 vs prices≈59600 — and was clipped away every frame).
+      render_cum_delta_real(chart);
+    }
+
+    // Per-candle delta histogram ("Delta" button had no render hook)
+    if (show_delta_overlay_) {
+      render_delta_overlay(chart);
     }
 
     // Render liquidity bars on the right-hand price axis
@@ -3002,7 +3181,6 @@ void ChartPanel::render_instrument_chart(const ChartInstance& chart) {
     if (show_aggressor_bubbles_) {
       render_aggressor_trade_bubbles(chart, render_start_idx, render_end_idx);
     }
-
     ImPlot::EndPlot();
   }
 
@@ -3327,7 +3505,7 @@ void ChartPanel::create_anchored_vwap_at_time(uint64_t timestamp) {
   ::btq::AnchoredVWAP new_vwap(timestamp);
 
   // Get the chart data to calculate the VWAP
-  auto charts = chart_manager_->get_charts();
+  const auto& charts = chart_manager_->get_charts();
   auto it = charts.find(chart_id_);
   if (it != charts.end()) {
     const ChartInstance& chart = it->second;
@@ -3964,51 +4142,52 @@ void ChartPanel::render_aggressor_trade_bubbles(const ChartInstance& chart, size
   ImDrawList* draw_list = ImPlot::GetPlotDrawList();
   if (!draw_list) return;
 
-  // Find the maximum volume for scaling bubble sizes
-  double max_volume = 1.0;
-  for (const auto& trade : aggressor_trades_) {
-    if (trade.volume > max_volume) {
-      max_volume = trade.volume;
-    }
-  }
-
-  // Draw bubbles for each aggressor trade
-  for (const auto& trade : aggressor_trades_) {
+  // Cull newest-first, CAP the draw count, scale against the KEPT set only.
+  // The old full-range, uncapped double-circle loop cost 2.07 ms/frame
+  // (measured [CHSEC]: every aggressor trade × lower_bound × PlotToPixels ×
+  // two default-tessellated circles ≈ 80+ verts each). New-first iteration
+  // also makes the cap mean "freshest bubbles win".
+  constexpr size_t kMaxBubbles = 1000;
+  using TradeT = typename std::remove_reference_t<decltype(aggressor_trades_)>::value_type;
+  std::vector<std::pair<const TradeT*, ImVec2>> kept;
+  kept.reserve(kMaxBubbles);
+  for (auto rit = aggressor_trades_.rbegin();
+       rit != aggressor_trades_.rend() && kept.size() < kMaxBubbles; ++rit) {
+    const auto& trade = *rit;
     // Find the closest candle in the visible range
     auto it = std::lower_bound(chart.dates.begin(), chart.dates.end(), trade.timestamp);
-    
     if (it == chart.dates.end()) continue;
-    
     size_t chart_idx = std::distance(chart.dates.begin(), it);
-    
     // Only render if the trade is within or near the visible range
     if (chart_idx < start_idx || chart_idx >= end_idx) {
-      // Check if it's close enough to the visible range to still be shown
       if (chart_idx < start_idx && (start_idx - chart_idx) > 5) continue;
       if (chart_idx >= end_idx && (chart_idx - end_idx) > 5) continue;
     }
+    kept.emplace_back(&trade, ImPlot::PlotToPixels(trade.timestamp, trade.price));
+  }
+  if (kept.empty()) return;
 
-    // Convert the trade timestamp and price to screen coordinates
-    ImVec2 bubble_pos = ImPlot::PlotToPixels(trade.timestamp, trade.price);
+  double max_volume = 1.0;
+  for (const auto& [tp, pos] : kept) {
+    (void)pos;
+    if (tp->volume > max_volume) max_volume = tp->volume;
+  }
 
+  for (const auto& [tp, bubble_pos] : kept) {
     // Calculate bubble size based on volume (scaled between min and max size)
-    float bubble_size = bubble_min_size_ + 
-                       (bubble_max_size_ - bubble_min_size_) * 
-                       (static_cast<float>(trade.volume) / static_cast<float>(max_volume));
-
-    // Determine color based on trade type (buy/sell)
-    ImVec4 color = trade.is_buy ? bubble_buy_color_ : bubble_sell_color_;
-    color.w *= bubble_opacity_; // Apply opacity
+    float bubble_size =
+        bubble_min_size_ + (bubble_max_size_ - bubble_min_size_) *
+                               (static_cast<float>(tp->volume) / static_cast<float>(max_volume));
+    ImVec4 color = tp->is_buy ? bubble_buy_color_ : bubble_sell_color_;
+    color.w *= bubble_opacity_;
     ImU32 im_color = ImGui::ColorConvertFloat4ToU32(color);
-
-    // Draw the bubble as a filled circle
-    draw_list->AddCircleFilled(bubble_pos, bubble_size, im_color);
-
-    // Draw a subtle border to make the bubble more visible
+    // Explicit low tessellation: bubbles are ≤6px; default adaptive
+    // tessellation produced 40+ segments per circle for no visible gain.
+    draw_list->AddCircleFilled(bubble_pos, bubble_size, im_color, 10);
     ImVec4 border_color = color;
     border_color.w = 0.3f; // Less opaque border
     ImU32 border_im_color = ImGui::ColorConvertFloat4ToU32(border_color);
-    draw_list->AddCircle(bubble_pos, bubble_size, border_im_color, 0, 1.0f);
+    draw_list->AddCircle(bubble_pos, bubble_size, border_im_color, 10, 1.0f);
   }
 }
 
@@ -4047,6 +4226,13 @@ void ChartPanel::update_aggressor_trades_data() {
 
 // 3.1 Top Toolbar (Main Controls) - called within ChartTopBar child
 void ChartPanel::render_top_toolbar() {
+  // Keep the lookup field in step with the GLOBAL symbol (the buffer's
+  // "BTC-USDT" default never followed fan-out switches).
+  if (toolbar_synced_symbol_ != symbol_) {
+    std::strncpy(symbol_input_buffer_, symbol_.c_str(), sizeof(symbol_input_buffer_) - 1);
+    symbol_input_buffer_[sizeof(symbol_input_buffer_) - 1] = '\0';
+    toolbar_synced_symbol_ = symbol_;
+  }
   // Symbol Lookup (InputText)
   ImGui::PushItemWidth(100);
   if (ImGui::InputText("##Symbol", symbol_input_buffer_, sizeof(symbol_input_buffer_), 
@@ -4064,31 +4250,33 @@ void ChartPanel::render_top_toolbar() {
   }
   
   ImGui::SameLine();
-  
-  // Timeframe Selector (Dropdown: 1m, 5m, 1H, 1D - simplified for toolbar)
-  const char* toolbar_timeframes[] = {"1m", "5m", "15m", "1h", "4h", "1d"};
+
+  // Toolbar TF list must contain the ACTUAL timeframe (see floating twin).
+  const char* toolbar_timeframes[] = {"1s", "1m", "5m", "15m", "1h", "4h", "1d"};
   int tf_index = 0;
   // Map current timeframe to index
   switch (timeframe_) {
-    case RenderEngine::TimeFrame::TF_1MIN: tf_index = 0; break;
-    case RenderEngine::TimeFrame::TF_5MIN: tf_index = 1; break;
-    case RenderEngine::TimeFrame::TF_15MIN: tf_index = 2; break;
-    case RenderEngine::TimeFrame::TF_1HOUR: tf_index = 3; break;
-    case RenderEngine::TimeFrame::TF_4HOUR: tf_index = 4; break;
-    case RenderEngine::TimeFrame::TF_1DAY: tf_index = 5; break;
+    case RenderEngine::TimeFrame::TF_1SEC: tf_index = 0; break;
+    case RenderEngine::TimeFrame::TF_1MIN: tf_index = 1; break;
+    case RenderEngine::TimeFrame::TF_5MIN: tf_index = 2; break;
+    case RenderEngine::TimeFrame::TF_15MIN: tf_index = 3; break;
+    case RenderEngine::TimeFrame::TF_1HOUR: tf_index = 4; break;
+    case RenderEngine::TimeFrame::TF_4HOUR: tf_index = 5; break;
+    case RenderEngine::TimeFrame::TF_1DAY: tf_index = 6; break;
     default: tf_index = 0; break;
   }
-  
+
   ImGui::PushItemWidth(60);
   if (ImGui::Combo("##TF", &tf_index, toolbar_timeframes, IM_ARRAYSIZE(toolbar_timeframes))) {
-    RenderEngine::TimeFrame new_tf = RenderEngine::TimeFrame::TF_1MIN;
+    RenderEngine::TimeFrame new_tf = RenderEngine::TimeFrame::TF_1SEC;
     switch (tf_index) {
-      case 0: new_tf = RenderEngine::TimeFrame::TF_1MIN; break;
-      case 1: new_tf = RenderEngine::TimeFrame::TF_5MIN; break;
-      case 2: new_tf = RenderEngine::TimeFrame::TF_15MIN; break;
-      case 3: new_tf = RenderEngine::TimeFrame::TF_1HOUR; break;
-      case 4: new_tf = RenderEngine::TimeFrame::TF_4HOUR; break;
-      case 5: new_tf = RenderEngine::TimeFrame::TF_1DAY; break;
+      case 0: new_tf = RenderEngine::TimeFrame::TF_1SEC; break;
+      case 1: new_tf = RenderEngine::TimeFrame::TF_1MIN; break;
+      case 2: new_tf = RenderEngine::TimeFrame::TF_5MIN; break;
+      case 3: new_tf = RenderEngine::TimeFrame::TF_15MIN; break;
+      case 4: new_tf = RenderEngine::TimeFrame::TF_1HOUR; break;
+      case 5: new_tf = RenderEngine::TimeFrame::TF_4HOUR; break;
+      case 6: new_tf = RenderEngine::TimeFrame::TF_1DAY; break;
     }
     set_timeframe(new_tf);
   }
@@ -4146,17 +4334,17 @@ void ChartPanel::render_top_toolbar() {
 // 3.2 Left Sidebar (Tools & Objects) - called within ChartLeftSidebar child
 void ChartPanel::render_left_sidebar() {
   // Crosshair button
-  ImVec4 crosshair_color = show_crosshair_ ? ImVec4(0.2f, 0.8f, 0.2f, 1.0f) : ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  ImVec4 crosshair_color = show_crosshair_ ? ImVec4(0.0f, 0.9f, 0.4f, 0.92f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
   ImGui::PushStyleColor(ImGuiCol_Button, crosshair_color);
   if (ImGui::Button("+", ImVec2(32, 32))) {
     show_crosshair_ = !show_crosshair_;
   }
   ImGui::PopStyleColor();
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("Crosshair");
-  
+
   // Drawing Tools button
   ImGui::Spacing();
-  ImVec4 drawing_color = show_drawing_tools_sidebar_ ? ImVec4(0.8f, 0.6f, 0.2f, 1.0f) : ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  ImVec4 drawing_color = show_drawing_tools_sidebar_ ? ImVec4(0.0f, 0.9f, 0.4f, 0.92f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
   ImGui::PushStyleColor(ImGuiCol_Button, drawing_color);
   if (ImGui::Button("D", ImVec2(32, 32))) {
     show_drawing_tools_sidebar_ = !show_drawing_tools_sidebar_;
@@ -4166,10 +4354,10 @@ void ChartPanel::render_left_sidebar() {
   }
   ImGui::PopStyleColor();
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drawing Tools");
-  
+
   // Overlays button
   ImGui::Spacing();
-  ImVec4 overlays_color = show_overlays_menu_ ? ImVec4(0.2f, 0.6f, 0.8f, 1.0f) : ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  ImVec4 overlays_color = show_overlays_menu_ ? ImVec4(0.0f, 0.9f, 0.4f, 0.92f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
   ImGui::PushStyleColor(ImGuiCol_Button, overlays_color);
   if (ImGui::Button("O", ImVec2(32, 32))) {
     show_overlays_menu_ = !show_overlays_menu_;
@@ -4179,10 +4367,10 @@ void ChartPanel::render_left_sidebar() {
   }
   ImGui::PopStyleColor();
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("Overlays");
-  
+
   // Indicators button
   ImGui::Spacing();
-  ImVec4 indicators_color = show_indicators_menu_ ? ImVec4(0.6f, 0.2f, 0.8f, 1.0f) : ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  ImVec4 indicators_color = show_indicators_menu_ ? ImVec4(0.0f, 0.9f, 0.4f, 0.92f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
   ImGui::PushStyleColor(ImGuiCol_Button, indicators_color);
   if (ImGui::Button("I", ImVec2(32, 32))) {
     show_indicators_menu_ = !show_indicators_menu_;
@@ -4195,7 +4383,7 @@ void ChartPanel::render_left_sidebar() {
 
   // Trade Bubbles button
   ImGui::Spacing();
-  ImVec4 bubbles_color = show_aggressor_bubbles_ ? ImVec4(0.0f, 0.8f, 0.0f, 1.0f) : ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  ImVec4 bubbles_color = show_aggressor_bubbles_ ? ImVec4(0.0f, 0.9f, 0.4f, 0.92f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
   ImGui::PushStyleColor(ImGuiCol_Button, bubbles_color);
   if (ImGui::Button("B", ImVec2(32, 32))) {
     show_aggressor_bubbles_ = !show_aggressor_bubbles_;
@@ -4207,11 +4395,11 @@ void ChartPanel::render_left_sidebar() {
   ImGui::Spacing();
   ImGui::Separator();
   ImGui::Spacing();
-  
+
   // Favorite tools section
   ImGui::Text("Fav");
   ImGui::Spacing();
-  
+
   // Initialize favorite tools if empty
   if (favorite_tools_.empty()) {
     favorite_tools_.emplace_back("Horizontal Line", "H", false);
@@ -4219,11 +4407,11 @@ void ChartPanel::render_left_sidebar() {
     favorite_tools_.emplace_back("Fibonacci", "F", true);
     favorite_tools_.emplace_back("Rectangle", "R", false);
   }
-  
+
   // Render favorite tools
   for (size_t i = 0; i < favorite_tools_.size(); ++i) {
     const auto& tool = favorite_tools_[i];
-    ImVec4 fav_color = tool.is_favorite ? ImVec4(1.0f, 0.8f, 0.0f, 1.0f) : ImVec4(0.4f, 0.4f, 0.4f, 1.0f);
+    ImVec4 fav_color = tool.is_favorite ? ImVec4(1.0f, 0.72f, 0.15f, 0.9f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
     ImGui::PushStyleColor(ImGuiCol_Button, fav_color);
     ImGui::PushID(static_cast<int>(i));
     if (ImGui::Button(tool.icon.c_str(), ImVec2(32, 28))) {
@@ -4672,7 +4860,7 @@ void ChartPanel::render_bottom_toolbar() {
   ImGui::SameLine();
 
   // Current volume info (if chart data available)
-  auto charts = chart_manager_->get_charts();
+  const auto& charts = chart_manager_->get_charts();
   auto it = charts.find(chart_id_);
   if (it != charts.end()) {
     const ChartInstance& chart = it->second;
@@ -4687,6 +4875,11 @@ void ChartPanel::render_bottom_toolbar() {
 
 // Floating toolbar implementations
 void ChartPanel::render_floating_top_toolbar() {
+  if (toolbar_synced_symbol_ != symbol_) {
+    std::strncpy(symbol_input_buffer_, symbol_.c_str(), sizeof(symbol_input_buffer_) - 1);
+    symbol_input_buffer_[sizeof(symbol_input_buffer_) - 1] = '\0';
+    toolbar_synced_symbol_ = symbol_;
+  }
   ImGui::SetNextWindowPos(floating_top_toolbar_pos_);
   ImGui::SetNextWindowSize(floating_top_toolbar_size_);
   
@@ -4714,30 +4907,32 @@ void ChartPanel::render_floating_top_toolbar() {
 
   ImGui::SameLine();
 
-  // Timeframe Selector (Dropdown: 1m, 5m, 1H, 1D - simplified for toolbar)
-  const char* toolbar_timeframes[] = {"1m", "5m", "15m", "1h", "4h", "1d"};
+  // Toolbar TF list must contain the ACTUAL timeframe (see top toolbar).
+  const char* toolbar_timeframes[] = {"1s", "1m", "5m", "15m", "1h", "4h", "1d"};
   int tf_index = 0;
   // Map current timeframe to index
   switch (timeframe_) {
-    case RenderEngine::TimeFrame::TF_1MIN: tf_index = 0; break;
-    case RenderEngine::TimeFrame::TF_5MIN: tf_index = 1; break;
-    case RenderEngine::TimeFrame::TF_15MIN: tf_index = 2; break;
-    case RenderEngine::TimeFrame::TF_1HOUR: tf_index = 3; break;
-    case RenderEngine::TimeFrame::TF_4HOUR: tf_index = 4; break;
-    case RenderEngine::TimeFrame::TF_1DAY: tf_index = 5; break;
+    case RenderEngine::TimeFrame::TF_1SEC: tf_index = 0; break;
+    case RenderEngine::TimeFrame::TF_1MIN: tf_index = 1; break;
+    case RenderEngine::TimeFrame::TF_5MIN: tf_index = 2; break;
+    case RenderEngine::TimeFrame::TF_15MIN: tf_index = 3; break;
+    case RenderEngine::TimeFrame::TF_1HOUR: tf_index = 4; break;
+    case RenderEngine::TimeFrame::TF_4HOUR: tf_index = 5; break;
+    case RenderEngine::TimeFrame::TF_1DAY: tf_index = 6; break;
     default: tf_index = 0; break;
   }
 
   ImGui::PushItemWidth(60);
   if (ImGui::Combo("##TF", &tf_index, toolbar_timeframes, IM_ARRAYSIZE(toolbar_timeframes))) {
-    RenderEngine::TimeFrame new_tf = RenderEngine::TimeFrame::TF_1MIN;
+    RenderEngine::TimeFrame new_tf = RenderEngine::TimeFrame::TF_1SEC;
     switch (tf_index) {
-      case 0: new_tf = RenderEngine::TimeFrame::TF_1MIN; break;
-      case 1: new_tf = RenderEngine::TimeFrame::TF_5MIN; break;
-      case 2: new_tf = RenderEngine::TimeFrame::TF_15MIN; break;
-      case 3: new_tf = RenderEngine::TimeFrame::TF_1HOUR; break;
-      case 4: new_tf = RenderEngine::TimeFrame::TF_4HOUR; break;
-      case 5: new_tf = RenderEngine::TimeFrame::TF_1DAY; break;
+      case 0: new_tf = RenderEngine::TimeFrame::TF_1SEC; break;
+      case 1: new_tf = RenderEngine::TimeFrame::TF_1MIN; break;
+      case 2: new_tf = RenderEngine::TimeFrame::TF_5MIN; break;
+      case 3: new_tf = RenderEngine::TimeFrame::TF_15MIN; break;
+      case 4: new_tf = RenderEngine::TimeFrame::TF_1HOUR; break;
+      case 5: new_tf = RenderEngine::TimeFrame::TF_4HOUR; break;
+      case 6: new_tf = RenderEngine::TimeFrame::TF_1DAY; break;
     }
     set_timeframe(new_tf);
   }
@@ -4816,7 +5011,7 @@ void ChartPanel::render_floating_left_sidebar() {
                ImGuiWindowFlags_AlwaysAutoResize);
 
   // Crosshair button
-  ImVec4 crosshair_color = show_crosshair_ ? ImVec4(0.2f, 0.8f, 0.2f, 1.0f) : ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  ImVec4 crosshair_color = show_crosshair_ ? ImVec4(0.0f, 0.9f, 0.4f, 0.92f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
   ImGui::PushStyleColor(ImGuiCol_Button, crosshair_color);
   if (ImGui::Button("+", ImVec2(32, 32))) {
     show_crosshair_ = !show_crosshair_;
@@ -4826,7 +5021,7 @@ void ChartPanel::render_floating_left_sidebar() {
 
   // Drawing Tools button
   ImGui::Spacing();
-  ImVec4 drawing_color = show_drawing_tools_sidebar_ ? ImVec4(0.8f, 0.6f, 0.2f, 1.0f) : ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  ImVec4 drawing_color = show_drawing_tools_sidebar_ ? ImVec4(0.0f, 0.9f, 0.4f, 0.92f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
   ImGui::PushStyleColor(ImGuiCol_Button, drawing_color);
   if (ImGui::Button("D", ImVec2(32, 32))) {
     show_drawing_tools_sidebar_ = !show_drawing_tools_sidebar_;
@@ -4839,7 +5034,7 @@ void ChartPanel::render_floating_left_sidebar() {
 
   // Overlays button
   ImGui::Spacing();
-  ImVec4 overlays_color = show_overlays_menu_ ? ImVec4(0.2f, 0.6f, 0.8f, 1.0f) : ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  ImVec4 overlays_color = show_overlays_menu_ ? ImVec4(0.0f, 0.9f, 0.4f, 0.92f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
   ImGui::PushStyleColor(ImGuiCol_Button, overlays_color);
   if (ImGui::Button("O", ImVec2(32, 32))) {
     show_overlays_menu_ = !show_overlays_menu_;
@@ -4852,7 +5047,7 @@ void ChartPanel::render_floating_left_sidebar() {
 
   // Indicators button
   ImGui::Spacing();
-  ImVec4 indicators_color = show_indicators_menu_ ? ImVec4(0.6f, 0.2f, 0.8f, 1.0f) : ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  ImVec4 indicators_color = show_indicators_menu_ ? ImVec4(0.0f, 0.9f, 0.4f, 0.92f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
   ImGui::PushStyleColor(ImGuiCol_Button, indicators_color);
   if (ImGui::Button("I", ImVec2(32, 32))) {
     show_indicators_menu_ = !show_indicators_menu_;
@@ -4865,7 +5060,7 @@ void ChartPanel::render_floating_left_sidebar() {
 
   // Trade Bubbles button
   ImGui::Spacing();
-  ImVec4 bubbles_color = show_aggressor_bubbles_ ? ImVec4(0.0f, 0.8f, 0.0f, 1.0f) : ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  ImVec4 bubbles_color = show_aggressor_bubbles_ ? ImVec4(0.0f, 0.9f, 0.4f, 0.92f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
   ImGui::PushStyleColor(ImGuiCol_Button, bubbles_color);
   if (ImGui::Button("B", ImVec2(32, 32))) {
     show_aggressor_bubbles_ = !show_aggressor_bubbles_;
@@ -4893,7 +5088,7 @@ void ChartPanel::render_floating_left_sidebar() {
   // Render favorite tools
   for (size_t i = 0; i < favorite_tools_.size(); ++i) {
     const auto& tool = favorite_tools_[i];
-    ImVec4 fav_color = tool.is_favorite ? ImVec4(1.0f, 0.8f, 0.0f, 1.0f) : ImVec4(0.4f, 0.4f, 0.4f, 1.0f);
+    ImVec4 fav_color = tool.is_favorite ? ImVec4(1.0f, 0.72f, 0.15f, 0.9f) : ImVec4(0.10f, 0.12f, 0.14f, 0.85f);
     ImGui::PushStyleColor(ImGuiCol_Button, fav_color);
     ImGui::PushID(static_cast<int>(i));
     if (ImGui::Button(tool.icon.c_str(), ImVec2(32, 28))) {
@@ -5066,7 +5261,7 @@ void ChartPanel::render_floating_bottom_toolbar() {
   ImGui::SameLine();
 
   // Current volume info (if chart data available)
-  auto charts = chart_manager_->get_charts();
+  const auto& charts = chart_manager_->get_charts();
   auto it = charts.find(chart_id_);
   if (it != charts.end()) {
     const ChartInstance& chart = it->second;
@@ -5160,6 +5355,112 @@ void ChartPanel::render_cumulative_delta_overlay(const ChartInstance& chart) {
       // Draw line segment
       draw_list->AddLine(points[i-1], points[i], ImGui::ColorConvertFloat4ToU32(color), 2.0f);
     }
+  }
+}
+
+
+void ChartPanel::render_cum_delta_real(const ChartInstance& chart) {
+  // Cumulative line from REAL aggressor trades (buys − sells per candle),
+  // scaled into the bottom 24% band of the plot with its OWN axis range.
+  if (chart.dates.empty()) return;
+  auto sid_opt = chart_manager_->getSymbolId(symbol_);
+  if (!sid_opt || !processor_) return;
+  ImDrawList* draw_list = ImPlot::GetPlotDrawList();
+  if (!draw_list) return;
+
+  const double dur_sec =
+      RenderEngine::MarketDataProcessor::getTimeFrameDuration(timeframe_) / 1e6;
+  std::vector<double> delta(chart.dates.size(), 0.0);
+  const auto& analytics = analytics_cache_;  // primed once per frame by render()
+  for (const auto& t : analytics.recent_trades) {
+    const double ts = static_cast<double>(t.timestamp) / 1e6;
+    auto it = std::upper_bound(chart.dates.begin(), chart.dates.end(), ts);
+    if (it == chart.dates.begin()) continue;
+    const size_t idx =
+        static_cast<size_t>(std::distance(chart.dates.begin(), it) - 1);
+    if (ts - chart.dates[idx] > dur_sec) continue;  // older than candle span
+    delta[idx] += t.is_buy ? t.size : -t.size;
+  }
+
+  std::vector<double> cum(delta.size(), 0.0);
+  double run = 0.0;
+  for (size_t i = 0; i < delta.size(); ++i) {
+    run += delta[i];
+    cum[i] = run;
+  }
+  if (cum.size() < 2) return;
+
+  const ImPlotRect lim = ImPlot::GetPlotLimits();
+  const float y_bottom = ImPlot::PlotToPixels(0.0, lim.Y.Min).y;
+  const float y_top = ImPlot::PlotToPixels(0.0, lim.Y.Max).y;
+  const float band_top = y_bottom - (y_bottom - y_top) * 0.24f;
+  double mn = cum.front(), mx = cum.front();
+  for (double v : cum) {
+    mn = std::min(mn, v);
+    mx = std::max(mx, v);
+  }
+  if (mx - mn < 1e-12) mx = mn + 1.0;
+
+  float prev_x = 0.0f, prev_y = 0.0f;
+  for (size_t i = 0; i < cum.size(); ++i) {
+    const float x = ImPlot::PlotToPixels(chart.dates[i], 0.0).x;
+    const float y =
+        y_bottom -
+        static_cast<float>((cum[i] - mn) / (mx - mn)) * (y_bottom - band_top);
+    if (i > 0) {
+      const ImU32 col = cum[i] >= cum[i - 1] ? IM_COL32(90, 230, 120, 235)
+                                              : IM_COL32(240, 90, 90, 235);
+      draw_list->AddLine(ImVec2(prev_x, prev_y), ImVec2(x, y), col, 1.6f);
+    }
+    prev_x = x;
+    prev_y = y;
+  }
+}
+
+void ChartPanel::render_delta_overlay(const ChartInstance& chart) {
+  // Per-candle aggressor delta histogram, zero line in the middle of the
+  // same bottom band the cumulative line uses.
+  if (chart.dates.empty()) return;
+  auto sid_opt = chart_manager_->getSymbolId(symbol_);
+  if (!sid_opt || !processor_) return;
+  ImDrawList* draw_list = ImPlot::GetPlotDrawList();
+  if (!draw_list) return;
+
+  const double dur_sec =
+      RenderEngine::MarketDataProcessor::getTimeFrameDuration(timeframe_) / 1e6;
+  std::vector<double> delta(chart.dates.size(), 0.0);
+  const auto& analytics = analytics_cache_;  // primed once per frame by render()
+  for (const auto& t : analytics.recent_trades) {
+    const double ts = static_cast<double>(t.timestamp) / 1e6;
+    auto it = std::upper_bound(chart.dates.begin(), chart.dates.end(), ts);
+    if (it == chart.dates.begin()) continue;
+    const size_t idx =
+        static_cast<size_t>(std::distance(chart.dates.begin(), it) - 1);
+    if (ts - chart.dates[idx] > dur_sec) continue;
+    delta[idx] += t.is_buy ? t.size : -t.size;
+  }
+  double max_abs = 1e-12;
+  for (double v : delta) max_abs = std::max(max_abs, std::abs(v));
+
+  const ImPlotRect lim = ImPlot::GetPlotLimits();
+  const float y_bottom = ImPlot::PlotToPixels(0.0, lim.Y.Min).y;
+  const float y_top = ImPlot::PlotToPixels(0.0, lim.Y.Max).y;
+  const float band_top = y_bottom - (y_bottom - y_top) * 0.24f;
+  const float mid = (y_bottom + band_top) * 0.5f;
+  const float amp = (y_bottom - band_top) * 0.5f;
+
+  for (size_t i = 0; i < delta.size(); ++i) {
+    if (std::abs(delta[i]) < 1e-12 || chart.dates[i] == 0) continue;
+    const float x0 =
+        ImPlot::PlotToPixels(chart.dates[i] - dur_sec * 0.4, 0.0).x;
+    const float x1 =
+        ImPlot::PlotToPixels(chart.dates[i] + dur_sec * 0.4, 0.0).x;
+    const float h =
+        static_cast<float>(std::abs(delta[i]) / max_abs) * amp;
+    const ImU32 col = delta[i] >= 0 ? IM_COL32(80, 220, 110, 175)
+                                    : IM_COL32(235, 85, 85, 175);
+    draw_list->AddRectFilled(ImVec2(x0, delta[i] >= 0 ? mid - h : mid),
+                             ImVec2(x1, delta[i] >= 0 ? mid : mid + h), col);
   }
 }
 

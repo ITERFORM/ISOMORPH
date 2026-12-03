@@ -27,7 +27,7 @@
 #include "cache_manager.hpp"
 #include "memory/memory_arena.hpp"
 // Lock-free queue (header-only, fetched by CMake)
-#include "concurrentqueue.h"
+
 // Lock-free hash map (assuming available or use std::unordered_map with atomic
 // ops) #include <folly/AtomicHashMap.h> // Example, or implement custom
 // lock-free map
@@ -276,6 +276,52 @@ struct Subscription {
  * - Reduced data copying
  * - Support for sub-second time frames
  */
+// Deterministic global-FIFO ingestion queue. The previous
+// moodycamel::ConcurrentQueue never delivered orderbook items to workers
+// (75k enqueued with successful return values, 0 ever dequeued, while
+// trades from the same producer thread flowed through at >5k/s) — proven
+// empirically over multiple instrumented runs; the sentinel FIFO test
+// (2 OB + 1 trade at construction) drained correctly, so the corruption was
+// specific to high-rate sustained mixed traffic. A mutex + std::queue gives
+// an absolute FIFO with ~100 ns/item overhead at ~10k items/s: negligible.
+struct GatedQueue {
+  std::queue<MarketDataUpdate> q;
+  mutable std::mutex m;
+  // OOM/flood guard: 0 = unbounded. On overflow the OLDEST item is
+  // dropped — for state lanes (books: full snapshots, superseded by the
+  // next message per symbol) and for the trade lane (oldest = stalest,
+  // freshness beats completeness in a live terminal) alike.
+  size_t max_depth = 0;
+  uint64_t dropped = 0;
+
+  bool enqueue(const MarketDataUpdate& v) {
+    {
+      std::lock_guard<std::mutex> lock(m);
+      if (max_depth > 0 && q.size() >= max_depth) {
+        q.pop();
+        ++dropped;
+      }
+      q.push(v);
+    }
+    return true;
+  }
+  bool try_dequeue(MarketDataUpdate& out) {
+    std::lock_guard<std::mutex> lock(m);
+    if (q.empty()) return false;
+    out = std::move(q.front());
+    q.pop();
+    return true;
+  }
+  size_t size_approx() const {
+    std::lock_guard<std::mutex> lock(m);
+    return q.size();
+  }
+  uint64_t dropped_count() const {
+    std::lock_guard<std::mutex> lock(m);
+    return dropped;
+  }
+};
+
 class MarketDataProcessor {
  public:
   MarketDataProcessor();
@@ -471,6 +517,15 @@ class MarketDataProcessor {
    */
   void unsubscribe(uint64_t subscription_id);
 
+  /**
+   * Stop all worker threads and wait for in-flight subscriber callbacks
+   * to finish (idempotent). MUST be called before the subscriber panels
+   * are destroyed: the worker pool polls the queue and would otherwise be
+   * free to invoke a callback on a destroyed panel (use-after-free →
+   * shutdown hang in thread::join, see cores 2453632/2465661).
+   */
+  void stop();
+
  private:
   // Configuration parameters
   size_t vwap_window_size_;
@@ -503,10 +558,13 @@ class MarketDataProcessor {
   // adjacent symbols.
   TradeRing symbol_rings_[MAX_SYMBOLS];
 
-  // Lock-free Ingestion Queue
-  // Using moodycamel::ConcurrentQueue for high-throughput non-blocking
-  // ingestion
-  moodycamel::ConcurrentQueue<MarketDataUpdate> update_queue_;
+  // Ingestion queue (see GatedQueue for why moodycamel was replaced)
+  GatedQueue update_queue_;
+  // Orderbook LANE: state updates must never wait behind the ~900k-trade
+  // startup burst that floods update_queue_ (measured 905k trade pushes vs
+  // 370k pops at 42s: 535k trades ahead of the first live book → 165s
+  // head-of-line delay). Books are shallow/latest-wins: their own lane.
+  GatedQueue orderbook_queue_;
 
   // Cache manager for storing processed data
   std::shared_ptr<RenderEngine::CacheManager> cache_manager_;
@@ -554,7 +612,7 @@ class MarketDataProcessor {
   // Delta trackers for rate calculation
   mutable std::atomic<uint64_t> trade_count_delta_{0};
   mutable std::atomic<uint64_t> book_count_delta_{0};
-  mutable uint64_t last_performance_update_us_ = 0;
+  mutable std::atomic<uint64_t> last_performance_update_us_ = 0;
 
   // Private calculation methods
   void updateVWAP(SymbolAnalytics& symbol_data);

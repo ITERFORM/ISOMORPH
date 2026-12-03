@@ -43,10 +43,28 @@ import fast_mssql
 #   3. ~/.btq/etc/btquant/secrets.py     home fallback (no venv)
 # If no secrets file is found the public defaults below are used, so importing
 # this module never fails — connections just fail auth until you set it up.
-_repo_root = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-)
-if _repo_root not in sys.path:
+def _find_repo_root():
+    """Locate the BTQuant repo root (the directory containing btq_secrets.py).
+
+    The naive 3-levels-up assumption only holds for the repo layout
+    (dependencies/backtrader/dontcommit.py). For a venv-installed copy
+    (site-packages/backtrader/dontcommit.py) it lands in the venv lib dir
+    and the import silently fell back to localhost. Try candidates and
+    accept the first one that actually contains btq_secrets.py.
+    """
+    candidates = [
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        os.path.expanduser("~/projects/PubBTQuant"),
+        os.path.expanduser("~/projects/BTQuant"),
+        os.environ.get("BTQ_REPO_ROOT", ""),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(os.path.join(c, "btq_secrets.py")):
+            return c
+    return None
+
+_repo_root = _find_repo_root()
+if _repo_root and _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 try:
     import btq_secrets
@@ -89,6 +107,10 @@ marketdata_connection_string = _conn(marketdata_database)
 
 
 def ptu():
+    """Legacy copy of the ASCII art; the live one lives in version.py."""
+    from .version import _ptu_enabled
+    if not _ptu_enabled():
+        return
     art = [
         r'''
                ...                            

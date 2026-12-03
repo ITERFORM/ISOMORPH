@@ -2,11 +2,49 @@
 #include "../hotspine/hotspine_writer.hpp"
 
 #include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <thread>
 
+namespace {
+// Emit the id<->symbol mapping consumed by BTQ_Render_Engine's SymbolRegistry
+// (/dev/shm/btquant_symbols.json, flat format the loader documents). Ids come
+// from HotSpine::generateSymbolId — the same function that stamps the ring —
+// so registry lookups can never drift from the live symbol_ids. Written
+// atomically (tmp + rename) at every collector start.
+void writeSymbolMappingFile(
+    const std::vector<ExchangeConnectionManager::ExchangeConfig>& exchanges,
+    const std::string& path) {
+  const std::string tmp = path + ".tmp";
+  std::ofstream out(tmp, std::ios::trunc);
+  if (!out) return;
+  out << "[\n";
+  bool first = true;
+  for (const auto& ex : exchanges) {
+    for (const auto& sym : ex.symbols) {
+      const uint32_t id =
+          HotSpine::generateSymbolId(ex.exchange_name, sym, ex.market_type);
+      if (!first) out << ",\n";
+      first = false;
+      out << "  {\"id\": " << id
+          << ", \"exchange\": \"" << ex.exchange_name
+          << "\", \"symbol\": \"" << sym << "\"}";
+    }
+  }
+  out << "\n]\n";
+  out.close();
+  if (!out.good()) return;
+  if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+    std::cerr << "Failed to write symbol mapping: " << path << std::endl;
+  }
+}
+} // namespace
+
 MarketDataCollector::MarketDataCollector(const Config& cfg)
     : config_(cfg) {
+
+  writeSymbolMappingFile(config_.exchanges, "/dev/shm/btquant_symbols.json");
 
     // Conditionally initialize MS SQL database
     if (config_.enable_mssql) {
